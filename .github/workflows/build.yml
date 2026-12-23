@@ -1077,7 +1077,18 @@ jobs:
         run: |
           cp -f ~/Melt_marble_out/vendor_boot_modules/* ~/AnyKernel3/_modules_hyperos/_vendor_boot_modules/
           cp -f ~/Melt_marble_out/vendor_dlkm_modules/* ~/AnyKernel3/_modules_hyperos/_vendor_dlkm_modules/
-          cp -f ~/Melt_marble_out/alt_kernel_modules/ntsync.ko ~/AnyKernel3/_modules_hyperos/_alt/ntsync.ko
+
+          # real alternative modules, under the names the AK3 template expects
+          cp -f ~/Melt_marble_out/alt_kernel_modules/ntsync.ko     ~/AnyKernel3/_modules_hyperos/_alt/ntsync.ko
+          cp -f ~/Melt_marble_out/alt_kernel_modules/camera.ko     ~/AnyKernel3/_modules_hyperos/_alt/OSS-camera.ko
+          cp -f ~/Melt_marble_out/alt_kernel_modules/ir-spi.ko     ~/AnyKernel3/_modules_hyperos/_alt/OSS-ir-spi.ko
+          cp -f ~/Melt_marble_out/alt_kernel_modules/msm_drm.ko    ~/AnyKernel3/_modules_hyperos/_alt/OSS-msm_drm.ko
+          cp -f ~/Melt_marble_out/alt_kernel_modules/sched-walt.ko ~/AnyKernel3/_modules_hyperos/_alt/OSS-sched-walt.ko
+
+          # bouquet_ci-style: never ship 11-byte placeholder stubs, only real modules
+          find ~/AnyKernel3/_modules_hyperos/_alt -type f -name '*.ko' -size -100c -delete
+          find ~/AnyKernel3/_modules_hyperos/_alt -type d -empty -delete
+
           cp -f ~/Melt_marble_out/Image ~/AnyKernel3/Image
           cp -f ~/Melt_marble_out/Image ~/AnyKernel3/Image_ksu
           cp -f ~/Melt_marble_out/Image ~/AnyKernel3/Image_susfs
