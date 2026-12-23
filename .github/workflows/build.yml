@@ -16,6 +16,16 @@ on:
         options:
           - llvm-latest
           - bouquet
+      susfs_ref:
+        description: "SuSFS commit/tag/branch; empty = gki-android12-5.10"
+        required: false
+        default: ""
+        type: string
+      nomount_ref:
+        description: "NoMount commit/tag/branch; empty = master"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -396,9 +406,25 @@ jobs:
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
 
       - name: Integrate SuSFS
+        env:
+          INPUT_SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
           set -uo pipefail
-          git clone --depth=1 -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          SUSFS_URL=https://gitlab.com/simonpunk/susfs4ksu.git
+          SUSFS_REF="${INPUT_SUSFS_REF:-}"
+          if [[ -n "$SUSFS_REF" ]]; then
+            echo "==> SuSFS: fetching ref ${SUSFS_REF}"
+            git init -q susfs
+            git -C susfs remote add origin "$SUSFS_URL"
+            if git -C susfs fetch --depth=1 origin "$SUSFS_REF" 2>/dev/null; then
+              git -C susfs checkout --detach FETCH_HEAD
+            else
+              git -C susfs fetch origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*"
+              git -C susfs checkout --detach "$SUSFS_REF"
+            fi
+          else
+            git clone --depth=1 -b gki-android12-5.10 "$SUSFS_URL" susfs
+          fi
           SUSFS_COMMIT=$(git -C susfs rev-parse --short HEAD)
           echo "SUSFS_COMMIT=$SUSFS_COMMIT" >> "$GITHUB_ENV"
           echo "==> SuSFS: simonpunk/susfs4ksu@${SUSFS_COMMIT}"
@@ -517,9 +543,15 @@ jobs:
           fi
 
       - name: Integrate NoMount
+        env:
+          INPUT_NOMOUNT_REF: ${{ inputs.nomount_ref }}
         run: |
           set -euo pipefail
-          curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash -s master
+          NOMOUNT_REF="${INPUT_NOMOUNT_REF:-master}"
+          echo "==> NoMount: target ${NOMOUNT_REF}"
+          curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh -o /tmp/nomount-setup.sh
+          bash /tmp/nomount-setup.sh "$NOMOUNT_REF"
+          echo "NOMOUNT_COMMIT=$(git -C NoMount rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/marble_defconfig
 
       - name: Integrate Re-Kernel (Netlink)
