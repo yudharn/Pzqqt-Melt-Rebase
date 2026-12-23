@@ -7,18 +7,13 @@ jobs:
   t:
     runs-on: ubuntu-latest
     steps:
-      - name: Test release permission
+      - name: Test existing tag release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "repo=$GITHUB_REPOSITORY sha=$GITHUB_SHA"
           set +e
-          gh api -i "repos/$GITHUB_REPOSITORY/releases/tags/melt-rebase-ci" | head -20
-          echo "--- create:"
-          gh release create perm-test-delete-me --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "perm test" --notes "delete me"
-          RC=$?
-          echo "CREATE_RC=$RC"
-          if [ "$RC" = 0 ]; then
-            gh release delete perm-test-delete-me --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
-            echo "CLEANUP_OK"
-          fi
+          echo "existing tag:"
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/melt-rebase-ci" | head -5
+          echo "--- create release on existing tag melt-rebase-ci:"
+          gh api -i -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name=melt-rebase-ci -f target_commitish=d3ee739480e97449cb7c7f18d1cea3fff3bf0698 -f name="Melt-Rebase Kernel CI" -f body="Automated Melt-Rebase CI build from d3ee739480e97449cb7c7f18d1cea3fff3bf0698 (20261223) with llvmorg-23.1.8."
+          echo "CREATE_RC=$?"
