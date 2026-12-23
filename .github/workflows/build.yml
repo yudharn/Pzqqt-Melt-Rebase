@@ -1,8 +1,6 @@
 name: Build Melt-Rebase Kernel (marble)
 
 on:
-  push:
-    branches: [Yudharn-melt-rebase]
   workflow_dispatch:
     inputs:
       kernel_ref:
