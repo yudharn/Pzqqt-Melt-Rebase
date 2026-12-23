@@ -1338,5 +1338,5 @@ jobs:
               echo "Release ${RELEASE_TAG} is missing but the tag exists; recreating the tag at ${KERNEL_COMMIT}"
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}"
             fi
-            gh release create "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --target "$KERNEL_COMMIT" --title "$RELEASE_TITLE" --notes "$NOTES"
+            gh release create "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
           fi
