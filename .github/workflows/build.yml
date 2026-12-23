@@ -270,8 +270,7 @@ jobs:
           ak = home / "AnyKernel3" / "anykernel.sh"
           s = ak.read_text()
 
-          if "disguised_adreno830=" not in s:
-              marker = '''# Disguised the GPU model as Adreno730v3
+          BLOCK_730 = '''# Disguised the GPU model as Adreno730v3
           disguised_adreno730=false
           if keycode_select \\
               "$_LANG_SELECT_DISGUISED_ADRENO730" \\
@@ -284,25 +283,32 @@ jobs:
           \tdisguised_adreno730=true
           fi
           '''
-              if marker not in s:
+
+          if "disguised_adreno830=" not in s:
+              if BLOCK_730 not in s:
                   raise SystemExit("Adreno730 selection block not found in anykernel.sh")
-              block = marker + '''
-          # Disguised the GPU model as Adreno830v2 (skipped when Adreno730 spoof is selected)
+              sel_730 = BLOCK_730.split("\n", 2)[2].rstrip("\n")
+              indented_730 = "\n".join(("\t" + line) if line else line for line in sel_730.splitlines())
+              new = '''# Disguised the GPU model as Adreno830v2
           disguised_adreno830=false
-          if ! ${disguised_adreno730}; then
-          \tif keycode_select \\
-          \t    "$_LANG_SELECT_DISGUISED_ADRENO830" \\
-          \t    " " \\
-          \t    "$_LANG_NOTES" \\
-          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_1" \\
-          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_2" \\
-          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_3" \\
-          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_4"; then
-          \t\tdisguised_adreno830=true
-          \tfi
+          if keycode_select \\
+              "$_LANG_SELECT_DISGUISED_ADRENO830" \\
+              " " \\
+              "$_LANG_NOTES" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_1" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_2" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_3" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_4"; then
+          \tdisguised_adreno830=true
+          fi
+
+          # Disguised the GPU model as Adreno730v3 (skipped when Adreno830 spoof is selected)
+          disguised_adreno730=false
+          if ! ${disguised_adreno830}; then
+          ''' + indented_730 + '''
           fi
           '''
-              s = s.replace(marker, block, 1)
+              s = s.replace(BLOCK_730, new, 1)
 
           if '"qcom,gpu-model" "Adreno830v2"' not in s:
               marker2 = '''# Copy the gpu frequency and voltage configuration of old dtb to the new dtb
