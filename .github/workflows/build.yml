@@ -433,8 +433,37 @@ jobs:
           cp susfs/kernel_patches/include/linux/* include/linux/
           PATCH="$(realpath susfs/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch)"
 
-          # --- lift the 5.10.276 vfs_statx() error check so the SuSFS hunk applies ---
-          LIFT_STATE=$(python3 - <<'PY'
+          # --- lift the 5.10.276 vfs_statx() error check only if the patch has a vfs_statx hunk ---
+          PATCH_TOUCHES_VFS_STATX=$(python3 - "$PATCH" <<'PY'
+          import re, sys
+          in_stat = False
+          hit = False
+          for line in open(sys.argv[1], errors='replace'):
+              raw = line.rstrip('\n')
+              if raw.startswith('diff --git '):
+                  in_stat = False
+              elif raw.startswith('+++ '):
+                  target = raw[4:].split('\t')[0].strip()
+                  in_stat = target in ('b/fs/stat.c', 'fs/stat.c')
+              elif in_stat and raw.startswith('@@'):
+                  if re.search(r'\bvfs_statx\b', raw):
+                      hit = True
+                      break
+              elif in_stat and raw[:1] in (' ', '+', '-'):
+                  if re.search(r'\bvfs_statx\b|vfs_getattr\(&path, stat', raw):
+                      hit = True
+                      break
+          print('yes' if hit else 'no')
+          PY
+          )
+          if [[ "$PATCH_TOUCHES_VFS_STATX" != "yes" && "$PATCH_TOUCHES_VFS_STATX" != "no" ]]; then
+            echo "::error::SuSFS: could not inspect the patch for vfs_statx hunks"
+            exit 1
+          fi
+
+          LIFTED=false
+          if [[ "$PATCH_TOUCHES_VFS_STATX" == "yes" ]]; then
+            LIFT_STATE=$(python3 - <<'PY'
           import re, sys
           p = 'fs/stat.c'
           s = open(p).read()
@@ -449,10 +478,12 @@ jobs:
           print("absent")
           PY
           )
-          LIFTED=false
-          if [ "$LIFT_STATE" = "lifted" ]; then
-            LIFTED=true
-            echo "==> SuSFS: temporarily lifted the 5.10.276 vfs_statx error check"
+            if [ "$LIFT_STATE" = "lifted" ]; then
+              LIFTED=true
+              echo "==> SuSFS: temporarily lifted the 5.10.276 vfs_statx error check"
+            fi
+          else
+            echo "==> SuSFS: patch has no vfs_statx hunk; skipping vfs_statx lift/restore"
           fi
 
           # --- apply the SuSFS patch; port the kallsyms hunk on token-indexed trees ---
