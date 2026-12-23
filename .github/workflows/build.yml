@@ -552,6 +552,7 @@ jobs:
           # CONFIG_DEBUG_INFO_DWARF4 is not set
           CONFIG_DEBUG_INFO_BTF=y
           CONFIG_DEBUG_INFO_BTF_MODULES=y
+          CONFIG_MTD_BLOCK2MTD=m
           EOF
 
       - name: Compile kernel
@@ -1137,7 +1138,7 @@ jobs:
           mkdir -p "$ALT/xiaomi_touch_los"
           llvm-strip -S out/drivers/power/supply/qti_battery_charger_main.ko -o "$ALT/NEW2-qti_battery_charger_main.ko"
           llvm-strip -S out/drivers/input/touchscreen/xiaomi_los/xiaomi_touch.ko -o "$ALT/xiaomi_touch_los/xiaomi_touch.ko"
-          llvm-strip -S out/drivers/input/touchscreen/goodix_berlin_driver/goodix_core.ko -o "$ALT/xiaomi_touch_los/goodix_core.ko"
+          llvm-strip -S out/drivers/input/touchscreen/goodix_9916r/goodix_core.ko -o "$ALT/xiaomi_touch_los/goodix_core.ko"
           llvm-strip -S out/drivers/soc/qcom/panel_event_notifier.ko -o "$ALT/xiaomi_touch_los/panel_event_notifier.ko"
 
       - name: Copy modules and images into AK3
