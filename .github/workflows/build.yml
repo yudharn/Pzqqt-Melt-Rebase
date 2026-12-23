@@ -392,73 +392,6 @@ jobs:
           key: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-${{ github.sha }}
           restore-keys: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-
 
-      - name: Build optional alt modules 1 (NEW battery charger, OSS-msm_drm-2, coresight)
-        continue-on-error: true
-        run: |
-          export PATH="$CLANG_ROOT:$PATH"
-          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
-          export CC=clang CXX=clang++ HOSTCC=clang HOSTCXX=clang++ LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
-          export KBUILD_BUILD_USER="Rebuild By" KBUILD_BUILD_HOST="Yudharn"
-          export LOCALVERSION="-${SHORT_SHA}"
-          export CCACHE_COMPILERCHECK=none CCACHE_BASEDIR="$PWD" CCACHE_NOHASHDIR=true CCACHE_NOHARDLINK=true
-
-          set -uo pipefail
-          # optional variant modules: never leave the tree patched, whatever happens
-          trap 'git checkout -- .' EXIT
-
-          DEFCONFIG=arch/arm64/configs/marble_defconfig
-          cat >> "$DEFCONFIG" <<'EOF'
-          CONFIG_MARBLE_TOGGLE=y
-          CONFIG_CORESIGHT_PLACEHOLDER=m
-          CONFIG_CORESIGHT_AMBA_PLACEHOLDER=m
-          EOF
-
-          curl -fsSL -o /tmp/display-1.diff https://github.com/Pzqqt/android_kernel_xiaomi_marble/commit/f88fd49add125cb15c92c8c1c5fc78d42c1a4392.diff
-          curl -fsSL -o /tmp/display-2.diff https://github.com/Pzqqt/android_kernel_xiaomi_marble/commit/1f9aad8ae1cf62b5aeb36034118d60557ff9134a.diff
-          git apply /tmp/display-1.diff /tmp/display-2.diff
-
-          make O=out marble_defconfig
-          make -j"$(nproc)" O=out KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -O3" KBUILD_LDFLAGS="-O3 --lto-O3" CC="ccache clang" HOSTCC="ccache clang"
-
-          ALT=~/AnyKernel3/_modules_hyperos/_alt
-          DLKM=~/AnyKernel3/_modules_hyperos/_vendor_dlkm_modules
-          llvm-strip -S out/drivers/power/supply/qti_battery_charger_main.ko -o "$ALT/NEW-qti_battery_charger_main.ko"
-          llvm-strip -S out/techpack/display/msm/msm_drm.ko -o "$ALT/OSS-msm_drm-2.ko"
-          llvm-strip -S out/drivers/hwtracing/google/coresight-clk-placeholder.ko -o "$DLKM/coresight-clk-placeholder.ko"
-          llvm-strip -S out/drivers/hwtracing/google/coresight-clk-amba-placeholder.ko -o "$DLKM/coresight-clk-amba-placeholder.ko"
-
-      - name: Build optional alt modules 2 (NEW2 battery charger, LineageOS touch)
-        continue-on-error: true
-        run: |
-          export PATH="$CLANG_ROOT:$PATH"
-          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
-          export CC=clang CXX=clang++ HOSTCC=clang HOSTCXX=clang++ LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
-          export KBUILD_BUILD_USER="Rebuild By" KBUILD_BUILD_HOST="Yudharn"
-          export LOCALVERSION="-${SHORT_SHA}"
-          export CCACHE_COMPILERCHECK=none CCACHE_BASEDIR="$PWD" CCACHE_NOHASHDIR=true CCACHE_NOHARDLINK=true
-
-          set -uo pipefail
-          trap 'git checkout -- .' EXIT
-
-          DEFCONFIG=arch/arm64/configs/marble_defconfig
-          cat >> "$DEFCONFIG" <<'EOF'
-          CONFIG_MARBLE_TOGGLE=y
-          CONFIG_MARBLE_TOGGLE_2=y
-          EOF
-
-          curl -fsSL -o /tmp/los-touch.diff "https://github.com/Pzqqt/android_kernel_xiaomi_marble/compare/617fd74a5da37ea930ac09a916e12ce4efdc7f23..melt-rebase-los-xiaomi-touch.diff"
-          git apply /tmp/los-touch.diff
-
-          make O=out marble_defconfig
-          make -j"$(nproc)" O=out KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -O3" KBUILD_LDFLAGS="-O3 --lto-O3" CC="ccache clang" HOSTCC="ccache clang"
-
-          ALT=~/AnyKernel3/_modules_hyperos/_alt
-          mkdir -p "$ALT/xiaomi_touch_los"
-          llvm-strip -S out/drivers/power/supply/qti_battery_charger_main.ko -o "$ALT/NEW2-qti_battery_charger_main.ko"
-          llvm-strip -S out/drivers/input/touchscreen/xiaomi_los/xiaomi_touch.ko -o "$ALT/xiaomi_touch_los/xiaomi_touch.ko"
-          llvm-strip -S out/drivers/input/touchscreen/goodix_berlin_driver/goodix_core.ko -o "$ALT/xiaomi_touch_los/goodix_core.ko"
-          llvm-strip -S out/drivers/soc/qcom/panel_event_notifier.ko -o "$ALT/xiaomi_touch_los/panel_event_notifier.ko"
-
       - name: Integrate BakaSU
         run: |
           set -euo pipefail
@@ -1139,6 +1072,73 @@ jobs:
 
           cp out/rekernel.bpf.o "${GITHUB_WORKSPACE}/rekernel.bpf.o"
           cp out/rekerneld_aarch64 "${GITHUB_WORKSPACE}/rekerneld_aarch64"
+
+      - name: Build optional alt modules 1 (NEW battery charger, OSS-msm_drm-2, coresight)
+        continue-on-error: true
+        run: |
+          export PATH="$CLANG_ROOT:$PATH"
+          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
+          export CC=clang CXX=clang++ HOSTCC=clang HOSTCXX=clang++ LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+          export KBUILD_BUILD_USER="Rebuild By" KBUILD_BUILD_HOST="Yudharn"
+          export LOCALVERSION="-${SHORT_SHA}"
+          export CCACHE_COMPILERCHECK=none CCACHE_BASEDIR="$PWD" CCACHE_NOHASHDIR=true CCACHE_NOHARDLINK=true
+
+          set -uo pipefail
+          # optional variant modules: revert only what this step changed, even on failure
+          trap 'git apply -R /tmp/display-1.diff /tmp/display-2.diff 2>/dev/null || true; sed -i "/^CONFIG_MARBLE_TOGGLE=y$/d; /^CONFIG_CORESIGHT_PLACEHOLDER=m$/d; /^CONFIG_CORESIGHT_AMBA_PLACEHOLDER=m$/d" arch/arm64/configs/marble_defconfig' EXIT
+
+          DEFCONFIG=arch/arm64/configs/marble_defconfig
+          cat >> "$DEFCONFIG" <<'EOF'
+          CONFIG_MARBLE_TOGGLE=y
+          CONFIG_CORESIGHT_PLACEHOLDER=m
+          CONFIG_CORESIGHT_AMBA_PLACEHOLDER=m
+          EOF
+
+          curl -fsSL -o /tmp/display-1.diff https://github.com/Pzqqt/android_kernel_xiaomi_marble/commit/f88fd49add125cb15c92c8c1c5fc78d42c1a4392.diff
+          curl -fsSL -o /tmp/display-2.diff https://github.com/Pzqqt/android_kernel_xiaomi_marble/commit/1f9aad8ae1cf62b5aeb36034118d60557ff9134a.diff
+          git apply /tmp/display-1.diff /tmp/display-2.diff
+
+          make O=out marble_defconfig
+          make -j"$(nproc)" O=out KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -O3" KBUILD_LDFLAGS="-O3 --lto-O3" CC="ccache clang" HOSTCC="ccache clang" modules
+
+          ALT=~/AnyKernel3/_modules_hyperos/_alt
+          DLKM=~/AnyKernel3/_modules_hyperos/_vendor_dlkm_modules
+          llvm-strip -S out/drivers/power/supply/qti_battery_charger_main.ko -o "$ALT/NEW-qti_battery_charger_main.ko"
+          llvm-strip -S out/techpack/display/msm/msm_drm.ko -o "$ALT/OSS-msm_drm-2.ko"
+          llvm-strip -S out/drivers/hwtracing/google/coresight-clk-placeholder.ko -o "$DLKM/coresight-clk-placeholder.ko"
+          llvm-strip -S out/drivers/hwtracing/google/coresight-clk-amba-placeholder.ko -o "$DLKM/coresight-clk-amba-placeholder.ko"
+
+      - name: Build optional alt modules 2 (NEW2 battery charger, LineageOS touch)
+        continue-on-error: true
+        run: |
+          export PATH="$CLANG_ROOT:$PATH"
+          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
+          export CC=clang CXX=clang++ HOSTCC=clang HOSTCXX=clang++ LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+          export KBUILD_BUILD_USER="Rebuild By" KBUILD_BUILD_HOST="Yudharn"
+          export LOCALVERSION="-${SHORT_SHA}"
+          export CCACHE_COMPILERCHECK=none CCACHE_BASEDIR="$PWD" CCACHE_NOHASHDIR=true CCACHE_NOHARDLINK=true
+
+          set -uo pipefail
+          trap 'git apply -R /tmp/los-touch.diff 2>/dev/null || true; sed -i "/^CONFIG_MARBLE_TOGGLE=y$/d; /^CONFIG_MARBLE_TOGGLE_2=y$/d" arch/arm64/configs/marble_defconfig' EXIT
+
+          DEFCONFIG=arch/arm64/configs/marble_defconfig
+          cat >> "$DEFCONFIG" <<'EOF'
+          CONFIG_MARBLE_TOGGLE=y
+          CONFIG_MARBLE_TOGGLE_2=y
+          EOF
+
+          curl -fsSL -o /tmp/los-touch.diff "https://github.com/Pzqqt/android_kernel_xiaomi_marble/compare/617fd74a5da37ea930ac09a916e12ce4efdc7f23..melt-rebase-los-xiaomi-touch.diff"
+          git apply /tmp/los-touch.diff
+
+          make O=out marble_defconfig
+          make -j"$(nproc)" O=out KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -O3" KBUILD_LDFLAGS="-O3 --lto-O3" CC="ccache clang" HOSTCC="ccache clang" modules
+
+          ALT=~/AnyKernel3/_modules_hyperos/_alt
+          mkdir -p "$ALT/xiaomi_touch_los"
+          llvm-strip -S out/drivers/power/supply/qti_battery_charger_main.ko -o "$ALT/NEW2-qti_battery_charger_main.ko"
+          llvm-strip -S out/drivers/input/touchscreen/xiaomi_los/xiaomi_touch.ko -o "$ALT/xiaomi_touch_los/xiaomi_touch.ko"
+          llvm-strip -S out/drivers/input/touchscreen/goodix_berlin_driver/goodix_core.ko -o "$ALT/xiaomi_touch_los/goodix_core.ko"
+          llvm-strip -S out/drivers/soc/qcom/panel_event_notifier.ko -o "$ALT/xiaomi_touch_los/panel_event_notifier.ko"
 
       - name: Copy modules and images into AK3
         run: |
