@@ -7,13 +7,13 @@ jobs:
   t:
     runs-on: ubuntu-latest
     steps:
-      - name: Test existing tag release
+      - name: Recreate release for existing tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set +e
-          echo "existing tag:"
-          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/melt-rebase-ci" | head -5
-          echo "--- create release on existing tag melt-rebase-ci:"
-          gh api -i -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name=melt-rebase-ci -f target_commitish=d3ee739480e97449cb7c7f18d1cea3fff3bf0698 -f name="Melt-Rebase Kernel CI" -f body="Automated Melt-Rebase CI build from d3ee739480e97449cb7c7f18d1cea3fff3bf0698 (20261223) with llvmorg-23.1.8."
-          echo "CREATE_RC=$?"
+          set -eux
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/melt-rebase-ci" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/melt-rebase-ci"
+          fi
+          gh release create melt-rebase-ci --repo "$GITHUB_REPOSITORY" --target d3ee739480e97449cb7c7f18d1cea3fff3bf0698 --title "Melt-Rebase Kernel CI" --notes "Automated Melt-Rebase CI build from d3ee739480e97449cb7c7f18d1cea3fff3bf0698 (20261223) with llvmorg-23.1.8."
+          gh release view melt-rebase-ci --repo "$GITHUB_REPOSITORY" --json tagName,name,targetCommitish
