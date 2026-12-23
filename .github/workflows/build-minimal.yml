@@ -1,0 +1,510 @@
+name: Build Melt-Rebase Kernel minimal (BakaSU+SuSFS+NoMount)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: melt-rebase-minimal
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CCACHE_DIR: /home/runner/.ccache
+      TZ: Asia/Jakarta
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Resolve build target
+        env:
+          INPUT_KERNEL_REF: 
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          KERNEL_REF="${INPUT_KERNEL_REF:-}"
+          if [ -n "$KERNEL_REF" ]; then
+            if git ls-remote --exit-code origin "refs/tags/$KERNEL_REF" >/dev/null 2>&1; then
+              git fetch --depth=1 origin "refs/tags/$KERNEL_REF"
+            elif git ls-remote --exit-code origin "refs/heads/$KERNEL_REF" >/dev/null 2>&1; then
+              git fetch --depth=1 origin "refs/heads/$KERNEL_REF"
+            else
+              FETCH_REF="$KERNEL_REF"
+              if [[ "$KERNEL_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+                FULL_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${KERNEL_REF}" --jq .sha 2>/dev/null || true)
+                if [ -n "$FULL_SHA" ]; then
+                  FETCH_REF="$FULL_SHA"
+                  echo "==> Resolved commit ${KERNEL_REF} to ${FULL_SHA}"
+                fi
+              fi
+              git fetch --depth=1 origin "$FETCH_REF"
+            fi
+            git checkout --detach FETCH_HEAD
+          fi
+          SHORT_SHA=$(git rev-parse --short=8 HEAD)
+          BUILD_DATE=$(date +'%Y%m%d')
+          KERNEL_VERSION=$(awk -F'=' '
+            /^VERSION[ \t]*=/      {gsub(/[ \t]/, "", $2); v=$2}
+            /^PATCHLEVEL[ \t]*=/   {gsub(/[ \t]/, "", $2); p=$2}
+            /^SUBLEVEL[ \t]*=/     {gsub(/[ \t]/, "", $2); s=$2}
+            /^EXTRAVERSION[ \t]*=/ {gsub(/[ \t]/, "", $2); e=$2}
+            END {print v "." p "." s e}
+          ' Makefile)
+          if [[ ! "$KERNEL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::Could not determine Linux kernel version from Makefile (got: '$KERNEL_VERSION')"
+            exit 1
+          fi
+          PACKAGE_VERSION="${KERNEL_VERSION}"
+          {
+            echo "SHORT_SHA=$SHORT_SHA"
+            echo "BUILD_DATE=$BUILD_DATE"
+            echo "KERNEL_VERSION=$KERNEL_VERSION"
+            echo "PACKAGE_VERSION=$PACKAGE_VERSION"
+            echo "RELEASE_TAG=Melt-Rebase-${KERNEL_VERSION}-${BUILD_DATE}-${SHORT_SHA}-${GITHUB_RUN_NUMBER}"
+            echo "RELEASE_TITLE=Melt-Rebase-${KERNEL_VERSION}-BakaSU"
+            echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}-BakaSU.zip"
+            echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Free up disk space
+        run: |
+          echo "==> Disk space before cleanup:"
+          df -h /
+          
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          sudo rm -rf /opt/az &
+          sudo rm -rf /usr/share/swift &
+          wait
+          
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          
+          echo "==> Disk space after cleanup:"
+          df -h /
+
+      - name: Setup SWAP
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libdw-dev \
+            build-essential lz4 zstd cpio python3 python3-rich python-is-python3 \
+            ccache aria2 unzip zip p7zip-full wget curl jq git dwarves \
+            gcc-aarch64-linux-gnu file
+
+      - name: Resolve Clang toolchain source
+        run: |
+          set -euo pipefail
+          # Pinned to LLVM 23.1.7, the toolchain of the last build that booted on marble.
+          LLVM_TAG="llvmorg-23.1.7"
+          LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-X64.tar.xz"
+          LLVM_ARCHIVE=$(basename "$LLVM_URL")
+          {
+            echo "LLVM_TAG=$LLVM_TAG"
+            echo "LLVM_URL=$LLVM_URL"
+            echo "LLVM_ARCHIVE=$LLVM_ARCHIVE"
+            echo "CLANG_ROOT=$GITHUB_WORKSPACE/toolchains/llvm-toolchain/bin"
+          } >> "$GITHUB_ENV"
+          echo "==> Clang source: pinned (${LLVM_TAG})"
+          echo "==> ${LLVM_URL}"
+
+      - name: Restore Clang/LLVM toolchain
+        id: toolchain-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: toolchains/llvm-toolchain
+          key: llvm-toolchain-${{ env.LLVM_TAG }}
+
+      - name: Download & extract Clang/LLVM toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          echo "==> Cache miss for ${LLVM_TAG}; downloading ${LLVM_URL}"
+          mkdir -p toolchains
+          cd toolchains
+          wget -q "$LLVM_URL" -O "$LLVM_ARCHIVE"
+          mkdir -p llvm-toolchain
+          tar -xJf "$LLVM_ARCHIVE" -C llvm-toolchain --strip-components=1
+          rm -f "$LLVM_ARCHIVE"
+          test -x "$CLANG_ROOT/clang" || { echo "::error::clang not found in the extracted toolchain"; exit 1; }
+
+      - name: Save Clang/LLVM toolchain to cache
+        if: success() && steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: toolchains/llvm-toolchain
+          key: llvm-toolchain-${{ env.LLVM_TAG }}
+
+      - name: Report Clang/LLVM toolchain
+        run: |
+          "$CLANG_ROOT/clang" --version
+          echo "==> LLVM tag: ${LLVM_TAG}"
+
+      - name: Prepare userspace tools
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/bin ~/stock_meta ~/Melt_marble_out
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          
+          echo "==> 7za"
+          mkdir -p /tmp/7z2606-linux-x64 && cd /tmp/7z2606-linux-x64
+          wget -nv https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz
+          tar -xJf ./7z2606-linux-x64.tar.xz
+          cp ./7zzs ~/.local/bin/7za
+          cd ~ && rm -rf /tmp/7z2606-linux-x64
+          
+          echo "==> HDiffPatch"
+          mkdir -p /tmp/hdiffpatch && cd /tmp/hdiffpatch
+          wget -nv https://github.com/sisong/HDiffPatch/releases/download/v4.12.2/hdiffpatch_v4.12.2_bin_linux64.zip
+          7za x -y ./hdiffpatch_v4.12.2_bin_linux64.zip
+          cp ./linux64/hdiffz ./linux64/hpatchz ~/.local/bin/
+          cd ~ && rm -rf /tmp/hdiffpatch
+          
+          echo "==> erofs-tools"
+          cd ~/.local/bin
+          wget -nv https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip
+          7za x -y ./erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip
+          rm ./erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip
+          
+          echo "==> payload_extract"
+          wget -nv https://github.com/sekaiacg/payload_extract/releases/download/v1.3.1-260422/payload_extract-v1.3.1-260422-Linux_x86_64.zip
+          7za x -y ./payload_extract-v1.3.1-260422-Linux_x86_64.zip
+          rm ./payload_extract-v1.3.1-260422-Linux_x86_64.zip
+          
+          echo "==> magiskboot"
+          wget -nv https://github.com/topjohnwu/Magisk/releases/download/v30.7/Magisk-v30.7.apk
+          7za e -y ./Magisk-v30.7.apk lib/x86_64/libmagiskboot.so -o.
+          mv ./libmagiskboot.so ./magiskboot
+          rm ./Magisk-v30.7.apk
+          
+          echo "==> fdtget/fdtput/avbtool/mkdtboimg"
+          for f in fdtget fdtput avbtool mkdtboimg.py; do
+            wget -nv "https://raw.githubusercontent.com/yudharn/Pzqqt-Melt-Rebase/841080b93cd4a867ab4f4601a93a694b22355e87/build-tools/${f}"
+          done
+          
+          echo "==> dtp"
+          cd ~
+          rm -rf ~/msm8998_offset_voltage
+          git clone https://github.com/lyq1996/msm8998_offset_voltage.git -b TWRP --depth=1
+          cd ~/msm8998_offset_voltage/dtp_src
+          gcc ./dtp.c -o ~/.local/bin/dtp
+          
+          chmod +x ~/.local/bin/*
+
+      - name: Clone AK3
+        run: |
+          rm -rf ~/AnyKernel3
+          git clone https://github.com/yudharn/AnyKernel3.git -b Anykernel3 --depth=1 ~/AnyKernel3
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-${{ github.sha }}
+          restore-keys: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-
+
+      - name: Integrate BakaSU
+        run: |
+          set -euo pipefail
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+
+      - name: Integrate SuSFS
+        env:
+          INPUT_SUSFS_REF: 
+        run: |
+          set -uo pipefail
+          SUSFS_URL=https://gitlab.com/simonpunk/susfs4ksu.git
+          SUSFS_REF="${INPUT_SUSFS_REF:-}"
+          if [[ -n "$SUSFS_REF" ]]; then
+            SUSFS_RESOLVED="$SUSFS_REF"
+            if [[ "$SUSFS_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              SUSFS_FULL=$(curl -fsSL "https://gitlab.com/api/v4/projects/simonpunk%2Fsusfs4ksu/repository/commits/${SUSFS_REF}" 2>/dev/null | jq -r '.id // empty' 2>/dev/null || true)
+              if [[ "$SUSFS_FULL" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "==> SuSFS: resolved ${SUSFS_REF} to ${SUSFS_FULL}"
+                SUSFS_RESOLVED="$SUSFS_FULL"
+              fi
+            fi
+            echo "==> SuSFS: fetching ref ${SUSFS_RESOLVED}"
+            git init -q susfs
+            git -C susfs remote add origin "$SUSFS_URL"
+            if git -C susfs fetch --depth=1 origin "$SUSFS_RESOLVED" 2>/dev/null; then
+              git -C susfs checkout --detach FETCH_HEAD
+            else
+              git -C susfs fetch origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*"
+              git -C susfs checkout --detach "$SUSFS_RESOLVED"
+            fi
+          else
+            git clone --depth=1 -b gki-android12-5.10 "$SUSFS_URL" susfs
+          fi
+          SUSFS_COMMIT=$(git -C susfs rev-parse --short=8 HEAD)
+          echo "SUSFS_COMMIT=$SUSFS_COMMIT" >> "$GITHUB_ENV"
+          echo "==> SuSFS: simonpunk/susfs4ksu@${SUSFS_COMMIT}"
+          
+          cp susfs/kernel_patches/fs/* fs/
+          cp susfs/kernel_patches/include/linux/* include/linux/
+          PATCH="$(realpath susfs/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch)"
+          
+          # --- lift the 5.10.276 vfs_statx() error check only if the patch has a vfs_statx hunk ---
+          PATCH_TOUCHES_VFS_STATX=$(python3 - "$PATCH" <<'PY'
+          import re, sys
+          in_stat = False
+          hit = False
+          for line in open(sys.argv[1], errors='replace'):
+              raw = line.rstrip('\n')
+              if raw.startswith('diff --git '):
+                  in_stat = False
+              elif raw.startswith('+++ '):
+                  target = raw[4:].split('\t')[0].strip()
+                  in_stat = target in ('b/fs/stat.c', 'fs/stat.c')
+              elif in_stat and raw.startswith('@@'):
+                  if re.search(r'\bvfs_statx\b', raw):
+                      hit = True
+                      break
+              elif in_stat and raw[:1] in (' ', '+', '-'):
+                  if re.search(r'\bvfs_statx\b|vfs_getattr\(&path, stat', raw):
+                      hit = True
+                      break
+          print('yes' if hit else 'no')
+          PY
+          )
+          if [[ "$PATCH_TOUCHES_VFS_STATX" != "yes" && "$PATCH_TOUCHES_VFS_STATX" != "no" ]]; then
+            echo "::error::SuSFS: could not inspect the patch for vfs_statx hunks"
+            exit 1
+          fi
+          
+          LIFTED=false
+          if [[ "$PATCH_TOUCHES_VFS_STATX" == "yes" ]]; then
+            LIFT_STATE=$(python3 - <<'PY'
+          import re, sys
+          p = 'fs/stat.c'
+          s = open(p).read()
+          m = re.search(r'(?ms)^(?:static )?int vfs_statx\(.*?^}', s)
+          if m:
+              fn = m.group(0)
+              new = fn.replace("\tif (error)\n\t\tgoto out_path;\n", "", 1).replace("out_path:\n", "", 1)
+              if new != fn:
+                  open(p, 'w').write(s[:m.start()] + new + s[m.end():])
+                  print("lifted")
+                  sys.exit(0)
+          print("absent")
+          PY
+          )
+            if [ "$LIFT_STATE" = "lifted" ]; then
+              LIFTED=true
+              echo "==> SuSFS: temporarily lifted the 5.10.276 vfs_statx error check"
+            fi
+          else
+            echo "==> SuSFS: patch has no vfs_statx hunk; skipping vfs_statx lift/restore"
+          fi
+          
+          # --- apply the SuSFS patch; port the kallsyms hunk on token-indexed trees ---
+          F=scripts/kallsyms.c
+          BEFORE=$(mktemp); AFTER=$(mktemp)
+          find . -name '*.rej' -not -path './.git/*' | sort > "$BEFORE"
+          RC=0
+          patch -p1 --batch --no-backup-if-mismatch < "$PATCH" || RC=$?
+          find . -name '*.rej' -not -path './.git/*' | sort > "$AFTER"
+          NEW=$(comm -13 "$BEFORE" "$AFTER" | tr '\n' ' ')
+          rm -f "$BEFORE" "$AFTER"
+          
+          if [[ $RC -ne 0 ]]; then
+            if [[ "$NEW" != "./scripts/kallsyms.c.rej " ]]; then
+              echo "::error::SuSFS: patch left rejects outside ${F}: ${NEW:-none}"
+              for r in $NEW; do echo "--- $r"; cat "$r"; done
+              exit 1
+            fi
+            if [[ $(grep -c '^@@' "$F.rej") -ne 1 ]] || ! grep -q '^+static int ksu_susfs_symbol_hide;' "$F.rej"; then
+              echo "::error::SuSFS: ${F} rejected more than the known flag/usage hunk"
+              cat "$F.rej"
+              exit 1
+            fi
+            if ! grep -q '^static int ksu_susfs_symbol_hide;' "$F"; then
+              if grep -q '^static unsigned char best_table_len\[256\];' "$F"; then
+                sed -i '/^static unsigned char best_table_len\[256\];$/a\\nstatic int ksu_susfs_symbol_hide;' "$F"
+              elif grep -q '^static int token_profit\[0x10000\];' "$F"; then
+                sed -i '/^static int token_profit\[0x10000\];$/a\\nstatic int ksu_susfs_symbol_hide;' "$F"
+              fi
+            fi
+            sed -i 's/\[--base-relative\] < in.map > out.S/[--base-relative] [--ksu-susfs-symbol-hide] < in.map > out.S/' "$F"
+            rm -f "$F.rej"
+            grep -q '^static int ksu_susfs_symbol_hide;' "$F" || { echo "::error::SuSFS: could not add the ksu_susfs_symbol_hide flag"; exit 1; }
+            grep -q '\[--ksu-susfs-symbol-hide\]' "$F" || { echo "::error::SuSFS: could not update the usage string"; exit 1; }
+            grep -q '"--ksu-susfs-symbol-hide"' "$F" || { echo "::error::SuSFS: ${F} does not parse --ksu-susfs-symbol-hide"; exit 1; }
+            echo "==> SuSFS: ${F} carries the token-indexed kallsyms backport; flag ported"
+          fi
+          
+          # --- restore the 5.10.276 error check on top of SuSFS ---
+          if ${LIFTED}; then
+            if awk '
+              /^(static )?int vfs_statx\(/            { in_fn = 1 }
+              in_fn && !got_call && /^\terror = vfs_getattr\(&path, stat, request_mask, flags\);$/ {
+                print; print "\tif (error)"; print "\t\tgoto out_path;"; got_call = 1; next
+              }
+              in_fn && got_call && !got_label && /^\tpath_put\(&path\);$/ {
+                print "out_path:"; got_label = 1
+              }
+              in_fn && /^}$/                            { in_fn = 0 }
+              { print }
+              END { if (!(got_call && got_label)) exit 3 }
+            ' fs/stat.c > fs/stat.c.statx \
+               && [ "$(grep -c 'goto out_path;' fs/stat.c.statx)" -eq 1 ] \
+               && [ "$(grep -c '^out_path:$' fs/stat.c.statx)" -eq 1 ]; then
+              mv fs/stat.c.statx fs/stat.c
+              echo "==> SuSFS: restored the 5.10.276 vfs_statx error check on top of SuSFS"
+            else
+              rm -f fs/stat.c.statx
+              echo "::warning::SuSFS: vfs_statx layout not recognised after SuSFS, 5.10.276 error check not restored (upstream calls the old behaviour harmless)"
+            fi
+          fi
+          
+          # --- configs ---
+          DEFCONFIG=arch/arm64/configs/marble_defconfig
+          cat >> "$DEFCONFIG" <<'CFG_EOF'
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CFG_EOF
+          
+          if ! grep -rqs --include='Kconfig*' --exclude-dir=.git --exclude-dir=out 'config KSU_SUSFS_PRIORITY_UID_FILTER' .; then
+            KCONF=$(grep -rls --include='Kconfig*' --exclude-dir=.git --exclude-dir=out 'config KSU_SUSFS_SUS_MAP' . | head -n1)
+            if [[ -n "$KCONF" ]]; then
+              printf '\nconfig KSU_SUSFS_PRIORITY_UID_FILTER\n\tbool "Hide selected app UIDs from priority syscalls"\n\tdepends on KSU_SUSFS\n\tdefault y\n' >> "$KCONF"
+              echo "==> SuSFS: added missing KSU_SUSFS_PRIORITY_UID_FILTER symbol to ${KCONF}"
+            else
+              echo "::warning::SuSFS: could not find the KSU_SUSFS Kconfig, PRIORITY_UID_FILTER symbol not added"
+            fi
+          fi
+
+      - name: Integrate NoMount
+        env:
+          INPUT_NOMOUNT_REF: 
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOMOUNT_REF="${INPUT_NOMOUNT_REF:-master}"
+          if [[ "$NOMOUNT_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            NOMOUNT_FULL=$(gh api "repos/maxsteeel/nomount/commits/${NOMOUNT_REF}" --jq .sha 2>/dev/null || true)
+            if [[ "$NOMOUNT_FULL" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "==> NoMount: resolved ${NOMOUNT_REF} to ${NOMOUNT_FULL}"
+              NOMOUNT_REF="$NOMOUNT_FULL"
+            fi
+          fi
+          echo "==> NoMount: target ${NOMOUNT_REF}"
+          curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh -o /tmp/nomount-setup.sh
+          bash /tmp/nomount-setup.sh "$NOMOUNT_REF"
+          echo "NOMOUNT_COMMIT=$(git -C NoMount rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/marble_defconfig
+
+      - name: Compile kernel
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_ROOT:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CC=clang
+          export CXX=clang++
+          export HOSTCC=clang
+          export HOSTCXX=clang++
+          export LD=ld.lld
+          export AR=llvm-ar
+          export NM=llvm-nm
+          export OBJCOPY=llvm-objcopy
+          export OBJDUMP=llvm-objdump
+          export STRIP=llvm-strip
+          export KBUILD_BUILD_USER="Rebuild By"
+          export KBUILD_BUILD_HOST="Yudharn"
+          unset LOCALVERSION || true
+          
+          export CCACHE_COMPILERCHECK=none
+          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_NOHARDLINK=true
+          mkdir -p "$CCACHE_DIR"
+          echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
+          ccache -M 3G
+          ccache -o compression=true
+          ccache -z
+          clang --version
+          
+          make O=out marble_defconfig
+          missing=0
+          for c in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER CONFIG_NOMOUNT; do
+            if grep -q "^${c}=y" out/.config; then
+              echo "==> ${c}=y"
+            else
+              echo "::error::${c} missing from out/.config"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          
+          # Image only: no modules are built in this diagnostic workflow.
+          make -j"$(nproc)" O=out KCFLAGS="-Wno-error=unused-function" \
+            CC="ccache clang" HOSTCC="ccache clang" Image
+          test -f out/arch/arm64/boot/Image || { echo "::error::kernel Image was not produced"; exit 1; }
+          
+          ccache -s
+
+      - name: Make AnyKernel3 package
+        run: |
+          set -euo pipefail
+          AK3="$HOME/AnyKernel3"
+          test -f "${AK3}/anykernel.sh"
+          # The template installer aborts without its module package; ship it untouched.
+          test -f "${AK3}/_modules_hyperos.7z"
+          rm -f "${AK3}/Image.7z"
+          (cd out/arch/arm64/boot && 7z a -bd "${AK3}/Image.7z" Image > /dev/null)
+          IMAGE_SHA1=$(sha1sum out/arch/arm64/boot/Image | awk '{print $1}')
+          sed -i "s/^SHA1_STOCK=\"0\"/SHA1_STOCK=\"${IMAGE_SHA1}\"/" "${AK3}/anykernel.sh"
+          (cd "${AK3}" && zip -r9 "${GITHUB_WORKSPACE}/${RELEASE_ASSET}" * -x .git > /dev/null)
+          test -f "${GITHUB_WORKSPACE}/${RELEASE_ASSET}"
+          echo "==> Packaged ${RELEASE_ASSET} (Image only, unmodified AK3 template)"
+
+      - name: Upload AK3 package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Melt-Rebase-${{ env.KERNEL_VERSION }}-BakaSU-minimal
+          path: ${{ env.RELEASE_ASSET }}
+          if-no-files-found: error
+          archive: false
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP="${GITHUB_WORKSPACE}/${RELEASE_ASSET}"
+          test -f "$ZIP"
+          NOTES="Minimal diagnostic build from ${KERNEL_COMMIT} (${BUILD_DATE}) with ${LLVM_TAG}.
+          Built with BakaSU, SuSFS and NoMount only (no Re-Kernel, no module rebuild). Kernel Image is built from source; AnyKernel3 ships its prebuilt HyperOS module package. Flash at your own risk."
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
+          else
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              echo "Release ${RELEASE_TAG} is missing but the tag exists; recreating the tag at ${KERNEL_COMMIT}"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}"
+            fi
+            gh release create "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
+          fi
