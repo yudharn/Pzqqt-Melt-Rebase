@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       kernel_ref:
-        description: "Kernel tag/branch/commit (8-char short SHA supported) to build; empty = Yudharn-melt-rebase HEAD"
+        description: "Kernel tag/branch/commit (7-char short SHA supported) to build; empty = Yudharn-melt-rebase HEAD"
         required: false
         default: ""
         type: string
       kernel_commit:
-        description: "Kernel source commit override (short SHA supported, like susfs_ref/nomount_ref); empty = use kernel_ref"
+        description: "Kernel source commit override (7-char short SHA supported, like nomount_ref); empty = use kernel_ref"
         required: false
         default: ""
         type: string
