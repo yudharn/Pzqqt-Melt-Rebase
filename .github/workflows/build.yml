@@ -17,12 +17,12 @@ on:
           - llvm-latest
           - bouquet
       susfs_ref:
-        description: "SuSFS commit/tag/branch (8-char short SHA supported); empty = gki-android12-5.10"
+        description: "SuSFS commit/tag/branch (8-char short SHA); empty = gki-android12-5.10"
         required: false
         default: ""
         type: string
       nomount_ref:
-        description: "NoMount commit/tag/branch (8-char short SHA supported); empty = master"
+        description: "NoMount commit/tag/branch (7-char short SHA); empty = master"
         required: false
         default: ""
         type: string
@@ -454,7 +454,7 @@ jobs:
           else
             git clone --depth=1 -b gki-android12-5.10 "$SUSFS_URL" susfs
           fi
-          SUSFS_COMMIT=$(git -C susfs rev-parse --short HEAD)
+          SUSFS_COMMIT=$(git -C susfs rev-parse --short=8 HEAD)
           echo "SUSFS_COMMIT=$SUSFS_COMMIT" >> "$GITHUB_ENV"
           echo "==> SuSFS: simonpunk/susfs4ksu@${SUSFS_COMMIT}"
 
@@ -619,7 +619,7 @@ jobs:
           echo "==> NoMount: target ${NOMOUNT_REF}"
           curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh -o /tmp/nomount-setup.sh
           bash /tmp/nomount-setup.sh "$NOMOUNT_REF"
-          echo "NOMOUNT_COMMIT=$(git -C NoMount rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "NOMOUNT_COMMIT=$(git -C NoMount rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
           echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/marble_defconfig
 
       - name: Integrate Re-Kernel (Netlink)
