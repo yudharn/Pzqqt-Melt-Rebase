@@ -1,0 +1,23 @@
+name: Perm test
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test release creation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          echo "== releases:"
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=10" --jq '.[] | "\(.tag_name) \(.name)"'
+          echo "== create on ancestor target:"
+          gh release create perm-test-delete-me --repo "$GITHUB_REPOSITORY" --target a455cd4abfd2f4a05c21db09cb8582d1e300d4a1 --title "perm test" --notes "delete me"
+          echo "CREATE_RC=$?"
+          if gh release view perm-test-delete-me --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete perm-test-delete-me --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            echo "CLEANUP_OK"
+          fi
