@@ -1,0 +1,1161 @@
+name: Build Melt-Rebase Kernel (marble)
+
+on:
+  push:
+    branches: [Yudharn-melt-rebase]
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "Kernel tag/branch/commit to build; empty = Yudharn-melt-rebase HEAD"
+        required: false
+        default: ""
+        type: string
+      clang_source:
+        description: "Clang toolchain source: bouquet (Slim LLVM 23.1.8) or llvm-latest (llvm/llvm-project)"
+        required: true
+        type: choice
+        default: bouquet
+        options:
+          - bouquet
+          - llvm-latest
+
+permissions:
+  contents: write
+
+concurrency:
+  group: melt-rebase-ci
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CCACHE_DIR: /home/runner/.ccache
+      TZ: Asia/Jakarta
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Resolve build target
+        env:
+          INPUT_KERNEL_REF: ${{ inputs.kernel_ref }}
+        run: |
+          set -euo pipefail
+          KERNEL_REF="${INPUT_KERNEL_REF:-}"
+          if [ -n "$KERNEL_REF" ]; then
+            if git ls-remote --exit-code origin "refs/tags/$KERNEL_REF" >/dev/null 2>&1; then
+              git fetch --depth=1 origin "refs/tags/$KERNEL_REF"
+            elif git ls-remote --exit-code origin "refs/heads/$KERNEL_REF" >/dev/null 2>&1; then
+              git fetch --depth=1 origin "refs/heads/$KERNEL_REF"
+            else
+              git fetch --depth=1 origin "$KERNEL_REF"
+            fi
+            git checkout --detach FETCH_HEAD
+          fi
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          BUILD_DATE=$(date +'%Y%m%d')
+          PACKAGE_VERSION="ci-${BUILD_DATE}-${SHORT_SHA}"
+          {
+            echo "SHORT_SHA=$SHORT_SHA"
+            echo "BUILD_DATE=$BUILD_DATE"
+            echo "PACKAGE_VERSION=$PACKAGE_VERSION"
+            echo "RELEASE_TAG=melt-rebase-ci"
+            echo "RELEASE_TITLE=Melt-Rebase Kernel CI"
+            echo "RELEASE_ASSET=Melt-marble-${PACKAGE_VERSION}-multi.zip"
+            echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Free up disk space
+        run: |
+          echo "==> Disk space before cleanup:"
+          df -h /
+
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          sudo rm -rf /opt/az &
+          sudo rm -rf /usr/share/swift &
+          wait
+
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+
+          echo "==> Disk space after cleanup:"
+          df -h /
+
+      - name: Setup SWAP
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libdw-dev \
+            build-essential lz4 zstd cpio python3 python3-rich python-is-python3 \
+            ccache aria2 unzip p7zip-full wget curl jq git dwarves \
+            gcc-aarch64-linux-gnu file
+
+      - name: Resolve Clang toolchain source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_CLANG_SOURCE: ${{ inputs.clang_source }}
+        run: |
+          set -euo pipefail
+          CLANG_SOURCE="${INPUT_CLANG_SOURCE:-bouquet}"
+          if [[ "$CLANG_SOURCE" == "bouquet" ]]; then
+            LLVM_TAG="23.1.8-bouquet"
+            LLVM_URL="https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-23.1.8-x86_64.tar.xz"
+          else
+            LLVM_JSON=""
+            for attempt in 1 2 3; do
+              if LLVM_JSON=$(curl -fsSL \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                https://api.github.com/repos/llvm/llvm-project/releases/latest); then
+                break
+              fi
+              echo "::warning::GitHub API call failed (attempt ${attempt}/3), retrying in 5s..."
+              sleep 5
+            done
+            [ -n "$LLVM_JSON" ] || { echo "::error::Could not reach the GitHub API."; exit 1; }
+            LLVM_TAG=$(jq -r '.tag_name' <<<"$LLVM_JSON")
+            LLVM_URL=$(jq -r '.assets[] | select(.name | test("Linux-X64\\.tar\\.xz$")) | .browser_download_url' <<<"$LLVM_JSON" | head -n 1)
+          fi
+          if [[ -z "${LLVM_TAG:-}" || "$LLVM_TAG" == "null" || -z "${LLVM_URL:-}" || "$LLVM_URL" == "null" ]]; then
+            echo "::error::Could not resolve a Linux-X64 LLVM toolchain (source: ${CLANG_SOURCE})."
+            exit 1
+          fi
+          LLVM_ARCHIVE=$(basename "$LLVM_URL")
+          {
+            echo "LLVM_TAG=$LLVM_TAG"
+            echo "LLVM_URL=$LLVM_URL"
+            echo "LLVM_ARCHIVE=$LLVM_ARCHIVE"
+            echo "CLANG_ROOT=$GITHUB_WORKSPACE/toolchains/llvm-toolchain/bin"
+          } >> "$GITHUB_ENV"
+          echo "==> Clang source: ${CLANG_SOURCE} (${LLVM_TAG})"
+          echo "==> ${LLVM_URL}"
+
+      - name: Restore Clang/LLVM toolchain
+        id: toolchain-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: toolchains/llvm-toolchain
+          key: llvm-toolchain-${{ env.LLVM_TAG }}
+
+      - name: Download & extract Clang/LLVM toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          echo "==> Cache miss for ${LLVM_TAG}; downloading ${LLVM_URL}"
+          mkdir -p toolchains
+          cd toolchains
+          wget -q "$LLVM_URL" -O "$LLVM_ARCHIVE"
+          mkdir -p llvm-toolchain
+          tar -xJf "$LLVM_ARCHIVE" -C llvm-toolchain --strip-components=1
+          rm -f "$LLVM_ARCHIVE"
+          test -x "$CLANG_ROOT/clang" || { echo "::error::clang not found in the extracted toolchain"; exit 1; }
+
+      - name: Save Clang/LLVM toolchain to cache
+        if: success() && steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: toolchains/llvm-toolchain
+          key: llvm-toolchain-${{ env.LLVM_TAG }}
+
+      - name: Report Clang/LLVM toolchain
+        run: |
+          "$CLANG_ROOT/clang" --version
+          echo "==> LLVM tag: ${LLVM_TAG}"
+
+      - name: Prepare userspace tools
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/bin ~/stock_meta ~/Melt_marble_out
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          echo "==> 7za"
+          mkdir -p /tmp/7z2606-linux-x64 && cd /tmp/7z2606-linux-x64
+          wget -nv https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz
+          tar -xJf ./7z2606-linux-x64.tar.xz
+          cp ./7zzs ~/.local/bin/7za
+          cd ~ && rm -rf /tmp/7z2606-linux-x64
+
+          echo "==> HDiffPatch"
+          mkdir -p /tmp/hdiffpatch && cd /tmp/hdiffpatch
+          wget -nv https://github.com/sisong/HDiffPatch/releases/download/v4.12.2/hdiffpatch_v4.12.2_bin_linux64.zip
+          7za x -y ./hdiffpatch_v4.12.2_bin_linux64.zip
+          cp ./linux64/hdiffz ./linux64/hpatchz ~/.local/bin/
+          cd ~ && rm -rf /tmp/hdiffpatch
+
+          echo "==> erofs-tools"
+          cd ~/.local/bin
+          wget -nv https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip
+          7za x -y ./erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip
+          rm ./erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip
+
+          echo "==> payload_extract"
+          wget -nv https://github.com/sekaiacg/payload_extract/releases/download/v1.3.1-260422/payload_extract-v1.3.1-260422-Linux_x86_64.zip
+          7za x -y ./payload_extract-v1.3.1-260422-Linux_x86_64.zip
+          rm ./payload_extract-v1.3.1-260422-Linux_x86_64.zip
+
+          echo "==> magiskboot"
+          wget -nv https://github.com/topjohnwu/Magisk/releases/download/v30.7/Magisk-v30.7.apk
+          7za e -y ./Magisk-v30.7.apk lib/x86_64/libmagiskboot.so -o.
+          mv ./libmagiskboot.so ./magiskboot
+          rm ./Magisk-v30.7.apk
+
+          echo "==> fdtget/fdtput/avbtool/mkdtboimg"
+          for f in fdtget fdtput avbtool mkdtboimg.py; do
+            wget -nv "https://raw.githubusercontent.com/yudharn/Pzqqt-Melt-Rebase/841080b93cd4a867ab4f4601a93a694b22355e87/build-tools/${f}"
+          done
+
+          echo "==> dtp"
+          cd ~
+          rm -rf ~/msm8998_offset_voltage
+          git clone https://github.com/lyq1996/msm8998_offset_voltage.git -b TWRP --depth=1
+          cd ~/msm8998_offset_voltage/dtp_src
+          gcc ./dtp.c -o ~/.local/bin/dtp
+
+          chmod +x ~/.local/bin/*
+
+      - name: Clone AK3
+        run: |
+          rm -rf ~/AnyKernel3
+          git clone https://github.com/Pzqqt/AnyKernel3.git -b Marble-Melt --depth=1 ~/AnyKernel3
+
+      - name: Extract stock firmware files from OS2.0.5.0.VMRCNXM
+        run: |
+          mkdir -p ~/img_OS2.0.5.0.VMRCNXM
+          cd ~/img_OS2.0.5.0.VMRCNXM
+          payload_extract -s -i "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS2.0.5.0.VMRCNXM/marble-ota_full-OS2.0.5.0.VMRCNXM-user-15.0-360119838b.zip" -X vendor_boot,vendor_dlkm -o .
+
+          mkdir -p ~/img_OS2.0.5.0.VMRCNXM/vendor_boot
+          cd ~/img_OS2.0.5.0.VMRCNXM/vendor_boot
+          mv ../vendor_boot.img ./
+          magiskboot unpack -h ./vendor_boot.img || :
+          cd vendor_ramdisk
+          magiskboot cpio ./ramdisk.cpio extract
+          cp ./lib/modules/modules.load ~/stock_meta/vb.load
+          cp ./lib/modules/modules.load.recovery ~/stock_meta/vb.recovery
+          cp ./lib/modules/modules.blocklist ~/stock_meta/vb.blocklist
+          # \x00depends=pm8941-pwrkey,smem,msm_dma_iommu_mapping,qcom_iommu_util,qcom_rpmh,llcc-qcom,msm-mmrm,spmi-pmic-arb,pinctrl-msm,panel_event_notifier,qcom-scm,hdcp_qseecom,fsa4480-i2c,msm_ext_display,qcom_ipc_logging,altmode-glink,dwc3-msm,gh_msgq,gh_irq_lend,gh_rm_drv,gh_mem_notifier\x00
+          # ->
+          # \x00depends=pm8941-pwrkey,smem,msm_dma_iommu_mapping,qcom_iommu_util,qcom_rpmh,llcc-qcom,msm-mmrm,spmi-pmic-arb,pinctrl-msm,panel_event_notifier,qcom-scm,hdcp,fsa4480-i2c,msm_ext_display,qcom_ipc_logging,altmode-glink,dwc3-msm,gh_msgq,gh_irq_lend,gh_rm_drv,gh_mem_notifier\x00\x00\x00\x00\x00\x00\x00\x00\x00
+          magiskboot hexpatch ./lib/modules/msm_drm.ko \
+            00646570656E64733D706D383934312D7077726B65792C736D656D2C6D736D5F646D615F696F6D6D755F6D617070696E672C71636F6D5F696F6D6D755F7574696C2C71636F6D5F72706D682C6C6C63632D71636F6D2C6D736D2D6D6D726D2C73706D692D706D69632D6172622C70696E6374726C2D6D736D2C70616E656C5F6576656E745F6E6F7469666965722C71636F6D2D73636D2C686463705F71736565636F6D2C667361343438302D6932632C6D736D5F6578745F646973706C61792C71636F6D5F6970635F6C6F6767696E672C616C746D6F64652D676C696E6B2C647763332D6D736D2C67685F6D7367712C67685F6972715F6C656E642C67685F726D5F6472762C67685F6D656D5F6E6F74696669657200 \
+            00646570656E64733D706D383934312D7077726B65792C736D656D2C6D736D5F646D615F696F6D6D755F6D617070696E672C71636F6D5F696F6D6D755F7574696C2C71636F6D5F72706D682C6C6C63632D71636F6D2C6D736D2D6D6D726D2C73706D692D706D69632D6172622C70696E6374726C2D6D736D2C70616E656C5F6576656E745F6E6F7469666965722C71636F6D2D73636D2C686463702C667361343438302D6932632C6D736D5F6578745F646973706C61792C71636F6D5F6970635F6C6F6767696E672C616C746D6F64652D676C696E6B2C647763332D6D736D2C67685F6D7367712C67685F6972715F6C656E642C67685F726D5F6472762C67685F6D656D5F6E6F746966696572000000000000000000
+          for f in bootinfo.ko \
+                   cpq.ko \
+                   goodix_core.ko \
+                   hwid.ko \
+                   ir-spi.ko \
+                   metis.ko \
+                   mi_freqwdg.ko \
+                   mi_memory.ko \
+                   mi_power.ko \
+                   mi_schedule.ko \
+                   mi_thermal_interface.ko \
+                   msm_drm.ko \
+                   mtdoops.ko \
+                   perf_helper.ko \
+                   pm8941-pwrkey.ko \
+                   soc_sleep_stats.ko \
+                   subsystem_sleep_stats.ko \
+                   swinfo.ko \
+                   ufs_qcom.ko \
+                   ufshcd-crypto-qti.ko; do
+            cp ./lib/modules/$f ~/AnyKernel3/_modules_hyperos/_vendor_boot_modules/
+          done
+          cp -f ./lib/modules/zram.ko     ~/AnyKernel3/_modules_hyperos/_alt/MI-zram.ko
+          cp -f ./lib/modules/zsmalloc.ko ~/AnyKernel3/_modules_hyperos/_alt/MI-zsmalloc.ko
+
+          mkdir -p ~/img_OS2.0.5.0.VMRCNXM/vendor_dlkm
+          cd ~/img_OS2.0.5.0.VMRCNXM/vendor_dlkm
+          mv ../vendor_dlkm.img ./
+          extract.erofs -s -i ./vendor_dlkm.img -x -o .
+          cd ./vendor_dlkm
+          cp ./lib/modules/modules.load ~/stock_meta/dlkm.load
+          cp ./lib/modules/modules.blocklist ~/stock_meta/dlkm.blocklist
+          # \x00depends=pm8941-pwrkey,smem,msm_dma_iommu_mapping,qcom_iommu_util,qcom_rpmh,llcc-qcom,msm-mmrm,spmi-pmic-arb,pinctrl-msm,panel_event_notifier,qcom-scm,hdcp_qseecom,fsa4480-i2c,msm_ext_display,qcom_ipc_logging,altmode-glink,dwc3-msm,gh_msgq,gh_irq_lend,gh_rm_drv,gh_mem_notifier\x00
+          # ->
+          # \x00depends=pm8941-pwrkey,smem,msm_dma_iommu_mapping,qcom_iommu_util,qcom_rpmh,llcc-qcom,msm-mmrm,spmi-pmic-arb,pinctrl-msm,panel_event_notifier,qcom-scm,hdcp,fsa4480-i2c,msm_ext_display,qcom_ipc_logging,altmode-glink,dwc3-msm,gh_msgq,gh_irq_lend,gh_rm_drv,gh_mem_notifier\x00\x00\x00\x00\x00\x00\x00\x00\x00
+          magiskboot hexpatch ./lib/modules/msm_drm.ko \
+            00646570656E64733D706D383934312D7077726B65792C736D656D2C6D736D5F646D615F696F6D6D755F6D617070696E672C71636F6D5F696F6D6D755F7574696C2C71636F6D5F72706D682C6C6C63632D71636F6D2C6D736D2D6D6D726D2C73706D692D706D69632D6172622C70696E6374726C2D6D736D2C70616E656C5F6576656E745F6E6F7469666965722C71636F6D2D73636D2C686463705F71736565636F6D2C667361343438302D6932632C6D736D5F6578745F646973706C61792C71636F6D5F6970635F6C6F6767696E672C616C746D6F64652D676C696E6B2C647763332D6D736D2C67685F6D7367712C67685F6972715F6C656E642C67685F726D5F6472762C67685F6D656D5F6E6F74696669657200 \
+            00646570656E64733D706D383934312D7077726B65792C736D656D2C6D736D5F646D615F696F6D6D755F6D617070696E672C71636F6D5F696F6D6D755F7574696C2C71636F6D5F72706D682C6C6C63632D71636F6D2C6D736D2D6D6D726D2C73706D692D706D69632D6172622C70696E6374726C2D6D736D2C70616E656C5F6576656E745F6E6F7469666965722C71636F6D2D73636D2C686463702C667361343438302D6932632C6D736D5F6578745F646973706C61792C71636F6D5F6970635F6C6F6767696E672C616C746D6F64652D676C696E6B2C647763332D6D736D2C67685F6D7367712C67685F6972715F6C656E642C67685F726D5F6472762C67685F6D656D5F6E6F746966696572000000000000000000
+          for f in binder_gki.ko \
+                   binderinfo.ko \
+                   camera.ko \
+                   cpq.ko \
+                   hardwareinfo.ko \
+                   ir-spi.ko \
+                   mi_freqwdg.ko \
+                   mi_thermal_interface.ko \
+                   miicmpfilter.ko \
+                   millet_binder.ko \
+                   millet_core.ko \
+                   millet_hs.ko \
+                   millet_oem_cgroup.ko \
+                   millet_pkg.ko \
+                   millet_sig.ko \
+                   minet.ko \
+                   miwill.ko \
+                   miwill_mode_redudancy.ko \
+                   msm_drm.ko \
+                   mtdoops.ko \
+                   perf_helper.ko \
+                   pm8941-pwrkey.ko \
+                   sla.ko \
+                   soc_sleep_stats.ko \
+                   subsystem_sleep_stats.ko; do
+            cp ./lib/modules/$f ~/AnyKernel3/_modules_hyperos/_vendor_dlkm_modules/
+          done
+
+      - name: Extract stock firmware files from OS2.0.201.0.VMRCNXM
+        run: |
+          mkdir -p ~/img_OS2.0.201.0.VMRCNXM
+          cd ~/img_OS2.0.201.0.VMRCNXM
+          payload_extract -s -i "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS2.0.201.0.VMRCNXM/marble-ota_full-OS2.0.201.0.VMRCNXM-user-15.0-d7bf073131.zip" -X vendor_boot,vendor_dlkm,dtbo -o .
+
+          mkdir -p ~/img_OS2.0.201.0.VMRCNXM/vendor_boot
+          cd ~/img_OS2.0.201.0.VMRCNXM/vendor_boot
+          mv ../vendor_boot.img ./
+          magiskboot unpack -h ./vendor_boot.img || :
+          cd vendor_ramdisk
+          magiskboot cpio ./ramdisk.cpio extract
+          cp ./lib/modules/migt.ko ~/AnyKernel3/_modules_hyperos/_vendor_boot_modules/
+
+          mkdir -p ~/img_OS2.0.201.0.VMRCNXM/vendor_dlkm
+          cd ~/img_OS2.0.201.0.VMRCNXM/vendor_dlkm
+          mv ../vendor_dlkm.img ./
+          extract.erofs -s -i ./vendor_dlkm.img -x -o .
+          cd ./vendor_dlkm
+          cp ./lib/modules/migt.ko ~/AnyKernel3/_modules_hyperos/_vendor_dlkm_modules/
+
+      - name: Extract stock firmware files from OS2.0.6.0.VLFCNXM
+        run: |
+          mkdir -p ~/img_OS2.0.6.0.VLFCNXM
+          cd ~/img_OS2.0.6.0.VLFCNXM
+          payload_extract -s -i "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS2.0.6.0.VLFCNXM/diting-ota_full-OS2.0.6.0.VLFCNXM-user-15.0-735fdaa693.zip" -X vendor_boot -o .
+
+          mkdir -p ~/img_OS2.0.6.0.VLFCNXM/vendor_boot
+          cd ~/img_OS2.0.6.0.VLFCNXM/vendor_boot
+          mv ../vendor_boot.img ./
+          magiskboot unpack -h ./vendor_boot.img || :
+          cd vendor_ramdisk
+          magiskboot cpio ./ramdisk.cpio extract
+          cp ./lib/modules/sched-walt.ko ~/AnyKernel3/_modules_hyperos/_vendor_boot_modules/
+
+      - name: Patching dtb & dtbo
+        run: |
+          mkdir -p /tmp/patch_dtb
+          cd /tmp/patch_dtb
+
+          mkdir -p _dtbs
+          cd _dtbs
+          cp ~/img_OS2.0.201.0.VMRCNXM/vendor_boot/dtb ./
+          dtb_img_splitted=$(dtp -i ./dtb | awk '{print $NF}')
+          ukee_dtb=
+          for dtb_file in $dtb_img_splitted; do
+                if [ "$(fdtget $dtb_file / model -ts)" == "Qualcomm Technologies, Inc. Ukee SoC" ]; then
+                        ukee_dtb="$dtb_file"
+                        break
+                fi
+          done
+          if [ -z "$ukee_dtb" ]; then
+            echo "Error: Can not found Ukee dtb file!"
+            exit 1
+          fi
+          cp "$ukee_dtb" /tmp/patch_dtb/dtb
+
+          cd /tmp/patch_dtb
+          cp ~/AnyKernel3/modify_dtb_and_dtboimg.sh ./
+          cp ~/img_OS2.0.201.0.VMRCNXM/dtbo.img ./
+
+          chmod +x modify_dtb_and_dtboimg.sh
+          ./modify_dtb_and_dtboimg.sh
+
+          cp -f ./dtb ~/AnyKernel3/_dtb/dtb
+          cp -f ./dtbo-0.img ~/AnyKernel3/_dtb/dtbo-0.img
+          cp -f ./dtbo-1.img ~/AnyKernel3/_dtb/dtbo-1.img
+
+          cd ~
+          rm -rf /tmp/patch_dtb
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-${{ github.sha }}
+          restore-keys: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-
+
+      - name: Integrate BakaSU
+        run: |
+          set -euo pipefail
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+
+      - name: Integrate SuSFS
+        run: |
+          set -uo pipefail
+          git clone --depth=1 -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          SUSFS_COMMIT=$(git -C susfs rev-parse --short HEAD)
+          echo "SUSFS_COMMIT=$SUSFS_COMMIT" >> "$GITHUB_ENV"
+          echo "==> SuSFS: simonpunk/susfs4ksu@${SUSFS_COMMIT}"
+
+          cp susfs/kernel_patches/fs/* fs/
+          cp susfs/kernel_patches/include/linux/* include/linux/
+          PATCH="$(realpath susfs/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch)"
+
+          # --- lift the 5.10.276 vfs_statx() error check so the SuSFS hunk applies ---
+          LIFT_STATE=$(python3 - <<'PY'
+          import re, sys
+          p = 'fs/stat.c'
+          s = open(p).read()
+          m = re.search(r'(?ms)^(?:static )?int vfs_statx\(.*?^}', s)
+          if m:
+              fn = m.group(0)
+              new = fn.replace("\tif (error)\n\t\tgoto out_path;\n", "", 1).replace("out_path:\n", "", 1)
+              if new != fn:
+                  open(p, 'w').write(s[:m.start()] + new + s[m.end():])
+                  print("lifted")
+                  sys.exit(0)
+          print("absent")
+          PY
+          )
+          LIFTED=false
+          if [ "$LIFT_STATE" = "lifted" ]; then
+            LIFTED=true
+            echo "==> SuSFS: temporarily lifted the 5.10.276 vfs_statx error check"
+          fi
+
+          # --- apply the SuSFS patch; port the kallsyms hunk on token-indexed trees ---
+          F=scripts/kallsyms.c
+          BEFORE=$(mktemp); AFTER=$(mktemp)
+          find . -name '*.rej' -not -path './.git/*' | sort > "$BEFORE"
+          RC=0
+          patch -p1 --batch --no-backup-if-mismatch < "$PATCH" || RC=$?
+          find . -name '*.rej' -not -path './.git/*' | sort > "$AFTER"
+          NEW=$(comm -13 "$BEFORE" "$AFTER" | tr '\n' ' ')
+          rm -f "$BEFORE" "$AFTER"
+
+          if [[ $RC -ne 0 ]]; then
+            if [[ "$NEW" != "./scripts/kallsyms.c.rej " ]]; then
+              echo "::error::SuSFS: patch left rejects outside ${F}: ${NEW:-none}"
+              for r in $NEW; do echo "--- $r"; cat "$r"; done
+              exit 1
+            fi
+            if [[ $(grep -c '^@@' "$F.rej") -ne 1 ]] || ! grep -q '^+static int ksu_susfs_symbol_hide;' "$F.rej"; then
+              echo "::error::SuSFS: ${F} rejected more than the known flag/usage hunk"
+              cat "$F.rej"
+              exit 1
+            fi
+            if ! grep -q '^static int ksu_susfs_symbol_hide;' "$F"; then
+              if grep -q '^static unsigned char best_table_len\[256\];' "$F"; then
+                sed -i '/^static unsigned char best_table_len\[256\];$/a\\nstatic int ksu_susfs_symbol_hide;' "$F"
+              elif grep -q '^static int token_profit\[0x10000\];' "$F"; then
+                sed -i '/^static int token_profit\[0x10000\];$/a\\nstatic int ksu_susfs_symbol_hide;' "$F"
+              fi
+            fi
+            sed -i 's/\[--base-relative\] < in.map > out.S/[--base-relative] [--ksu-susfs-symbol-hide] < in.map > out.S/' "$F"
+            rm -f "$F.rej"
+            grep -q '^static int ksu_susfs_symbol_hide;' "$F" || { echo "::error::SuSFS: could not add the ksu_susfs_symbol_hide flag"; exit 1; }
+            grep -q '\[--ksu-susfs-symbol-hide\]' "$F" || { echo "::error::SuSFS: could not update the usage string"; exit 1; }
+            grep -q '"--ksu-susfs-symbol-hide"' "$F" || { echo "::error::SuSFS: ${F} does not parse --ksu-susfs-symbol-hide"; exit 1; }
+            echo "==> SuSFS: ${F} carries the token-indexed kallsyms backport; flag ported"
+          fi
+
+          # --- restore the 5.10.276 error check on top of SuSFS ---
+          if ${LIFTED}; then
+            if awk '
+              /^(static )?int vfs_statx\(/            { in_fn = 1 }
+              in_fn && !got_call && /^\terror = vfs_getattr\(&path, stat, request_mask, flags\);$/ {
+                print; print "\tif (error)"; print "\t\tgoto out_path;"; got_call = 1; next
+              }
+              in_fn && got_call && !got_label && /^\tpath_put\(&path\);$/ {
+                print "out_path:"; got_label = 1
+              }
+              in_fn && /^}$/                            { in_fn = 0 }
+              { print }
+              END { if (!(got_call && got_label)) exit 3 }
+            ' fs/stat.c > fs/stat.c.statx \
+               && [ "$(grep -c 'goto out_path;' fs/stat.c.statx)" -eq 1 ] \
+               && [ "$(grep -c '^out_path:$' fs/stat.c.statx)" -eq 1 ]; then
+              mv fs/stat.c.statx fs/stat.c
+              echo "==> SuSFS: restored the 5.10.276 vfs_statx error check on top of SuSFS"
+            else
+              rm -f fs/stat.c.statx
+              echo "::warning::SuSFS: vfs_statx layout not recognised after SuSFS, 5.10.276 error check not restored (upstream calls the old behaviour harmless)"
+            fi
+          fi
+
+          # --- configs ---
+          DEFCONFIG=arch/arm64/configs/marble_defconfig
+          cat >> "$DEFCONFIG" <<'CFG_EOF'
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          # CONFIG_UNAME_OVERRIDE is not set
+          CFG_EOF
+
+          if ! grep -rqs --include='Kconfig*' --exclude-dir=.git --exclude-dir=out 'config KSU_SUSFS_PRIORITY_UID_FILTER' .; then
+            KCONF=$(grep -rls --include='Kconfig*' --exclude-dir=.git --exclude-dir=out 'config KSU_SUSFS_SUS_MAP' . | head -n1)
+            if [[ -n "$KCONF" ]]; then
+              printf '\nconfig KSU_SUSFS_PRIORITY_UID_FILTER\n\tbool "Hide selected app UIDs from priority syscalls"\n\tdepends on KSU_SUSFS\n\tdefault y\n' >> "$KCONF"
+              echo "==> SuSFS: added missing KSU_SUSFS_PRIORITY_UID_FILTER symbol to ${KCONF}"
+            else
+              echo "::warning::SuSFS: could not find the KSU_SUSFS Kconfig, PRIORITY_UID_FILTER symbol not added"
+            fi
+          fi
+
+      - name: Integrate NoMount
+        run: |
+          set -euo pipefail
+          curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash -s master
+          echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/marble_defconfig
+
+      - name: Integrate Re-Kernel (Netlink)
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/Sakion-Team/Re-Kernel.git rekernel-src
+          bash rekernel-src/Integrate/patches.sh
+          echo "CONFIG_REKERNEL=y" >> arch/arm64/configs/marble_defconfig
+          echo "CONFIG_REKERNEL_NETWORK=y" >> arch/arm64/configs/marble_defconfig
+
+      - name: Compile kernel
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_ROOT:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CC=clang
+          export CXX=clang++
+          export HOSTCC=clang
+          export HOSTCXX=clang++
+          export LD=ld.lld
+          export AR=llvm-ar
+          export NM=llvm-nm
+          export OBJCOPY=llvm-objcopy
+          export OBJDUMP=llvm-objdump
+          export STRIP=llvm-strip
+          export KBUILD_BUILD_USER="Rebuild By"
+          export KBUILD_BUILD_HOST="Yudharn"
+          export LOCALVERSION="-${SHORT_SHA}"
+
+          export CCACHE_COMPILERCHECK=none
+          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_NOHARDLINK=true
+          mkdir -p "$CCACHE_DIR"
+          echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
+          ccache -M 3G
+          ccache -o compression=true
+          ccache -z
+          clang --version
+
+          make O=out marble_defconfig
+          missing=0
+          for c in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER CONFIG_NOMOUNT \
+                   CONFIG_REKERNEL CONFIG_REKERNEL_NETWORK CONFIG_BPF_SYSCALL CONFIG_DEBUG_INFO_BTF; do
+            if grep -q "^${c}=y" out/.config; then
+              echo "==> ${c}=y"
+            else
+              echo "::error::${c} missing from out/.config"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+
+          make -j"$(nproc)" O=out \
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -O3" \
+            KBUILD_LDFLAGS="-O3 --lto-O3" \
+            CC="ccache clang" HOSTCC="ccache clang"
+
+      - name: Collect kernel modules
+        run: |
+          set -u
+          set -o pipefail
+          set +e
+          export PATH="$CLANG_ROOT:$PATH"
+          OUTPUT_DIR=~/Melt_marble_out
+          KDIR="$GITHUB_WORKSPACE"
+          mkdir -p ${OUTPUT_DIR}/vendor_boot_modules ${OUTPUT_DIR}/vendor_dlkm_modules ${OUTPUT_DIR}/alt_kernel_modules
+
+          both_need_modules='
+          crypto/lzo-rle.ko
+          crypto/lzo.ko
+          drivers/block/zram/zram.ko
+          drivers/bluetooth/bt_fm_slim.ko
+          drivers/bluetooth/btpower.ko
+          drivers/bus/mhi/controllers/mhi_cntrl_qcom.ko
+          drivers/bus/mhi/devices/mhi_dev_dtr.ko
+          drivers/bus/mhi/devices/mhi_dev_netdev.ko
+          drivers/bus/mhi/devices/mhi_dev_uci.ko
+          drivers/bus/mhi/host/mhi.ko
+          drivers/char/frpc-adsprpc.ko
+          drivers/char/hw_random/msm_rng.ko
+          drivers/char/xlogchar.ko
+          drivers/clk/qcom/camcc-diwali.ko
+          drivers/clk/qcom/camcc-waipio.ko
+          drivers/clk/qcom/debugcc-diwali.ko
+          drivers/clk/qcom/debugcc-waipio.ko
+          drivers/clk/qcom/gpucc-diwali.ko
+          drivers/clk/qcom/gpucc-waipio.ko
+          drivers/clk/qcom/videocc-diwali.ko
+          drivers/clk/qcom/videocc-waipio.ko
+          drivers/cpuidle/governors/qcom_lpm.ko
+          drivers/crypto/msm/qce50.ko
+          drivers/crypto/msm/qcedev-mod.ko
+          drivers/dma/qcom/bam_dma.ko
+          drivers/dma/qcom/gpi.ko
+          drivers/dma/qcom/pci-edma.ko
+          drivers/firmware/arm_scmi/gplaf_vendor.ko
+          drivers/firmware/arm_scmi/plh_vendor.ko
+          drivers/firmware/arm_scmi/shared_rail_vendor.ko
+          drivers/firmware/qcom/tz_log.ko
+          drivers/gpu/msm/msm_kgsl.ko
+          drivers/hwmon/hwmon.ko
+          drivers/hwmon/qti_amoled_ecm.ko
+          drivers/i2c/busses/i2c-msm-geni.ko
+          drivers/i3c/master/i3c-master-msm-geni.ko
+          drivers/iio/adc/qcom-spmi-adc5.ko
+          drivers/iio/adc/qcom-vadc-common.ko
+          drivers/input/fingerprint/fpc_1540/fpc1540.ko
+          drivers/input/fingerprint/goodix_3626/goodix_3626.ko
+          drivers/input/fingerprint/xiaomi_fp/xiaomifp.ko
+          drivers/input/misc/qcom-hv-haptics.ko
+          drivers/interconnect/icc-test.ko
+          drivers/interconnect/qcom/qnoc-parrot.ko
+          drivers/irqchip/msm_show_resume_irq.ko
+          drivers/leds/leds-qpnp-vibrator-ldo.ko
+          drivers/leds/leds-qti-flash.ko
+          drivers/leds/leds-qti-tri-led.ko
+          drivers/media/platform/msm/synx/qcom_ipc_lite.ko
+          drivers/media/platform/msm/synx/synx-driver.ko
+          drivers/media/radio/rtc6226/radio-i2c-rtc6226-qca.ko
+          drivers/mfd/qcom-i2c-pmic.ko
+          drivers/misc/hdcp/hdcp.ko
+          drivers/misc/qseecom-mod.ko
+          drivers/mmc/host/sdhci-msm.ko
+          drivers/mtd/chips/chipreg.ko
+          drivers/mtd/devices/block2mtd.ko
+          drivers/mtd/mtd.ko
+          drivers/mtd/mtd_blkdevs.ko
+          drivers/mtd/mtdblock.ko
+          drivers/mtd/parsers/ofpart.ko
+          drivers/net/wireless/cnss2/cnss2.ko
+          drivers/net/wireless/cnss_genl/cnss_nl.ko
+          drivers/net/wireless/cnss_prealloc/cnss_prealloc.ko
+          drivers/net/wireless/cnss_utils/cnss_plat_ipc_qmi_svc.ko
+          drivers/net/wireless/cnss_utils/cnss_utils.ko
+          drivers/net/wireless/cnss_utils/wlan_firmware_service.ko
+          drivers/net/wireless/mi_cnss_statistic/mi_cnss_statistic.ko
+          drivers/nvmem/nvmem_qfprom.ko
+          drivers/pci/controller/pci-msm-drv.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-14nm.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-v3.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-anarok.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-lahaina.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-parrot.ko
+          drivers/pinctrl/qcom/pinctrl-spmi-gpio.ko
+          drivers/pinctrl/qcom/pinctrl-spmi-mpp.ko
+          drivers/platform/msm/ep_pcie/ep_pcie_drv.ko
+          drivers/platform/msm/ipa_fmwk/ipa_fmwk.ko
+          drivers/platform/msm/mhi_dev/mhi_dev_drv.ko
+          drivers/platform/msm/mhi_dev/mhi_dev_net.ko
+          drivers/platform/msm/sps/sps_drv.ko
+          drivers/platform/msm/usb_bam.ko
+          drivers/power/reset/qcom-pon.ko
+          drivers/power/supply/qti_battery_charger_main.ko
+          drivers/pwm/pwm-qti-lpg.ko
+          drivers/regulator/qcom_pm8008-regulator.ko
+          drivers/regulator/qpnp-amoled-regulator.ko
+          drivers/remoteproc/qcom_esoc.ko
+          drivers/remoteproc/qcom_pil_info.ko
+          drivers/remoteproc/qcom_q6v5.ko
+          drivers/remoteproc/qcom_q6v5_pas.ko
+          drivers/remoteproc/qcom_sysmon.ko
+          drivers/remoteproc/rproc_qcom_common.ko
+          drivers/rpmsg/qcom_glink.ko
+          drivers/rpmsg/qcom_glink_smem.ko
+          drivers/rpmsg/qcom_smd.ko
+          drivers/scsi/sg.ko
+          drivers/slimbus/slim-qcom-ngd-ctrl.ko
+          drivers/slimbus/slimbus.ko
+          drivers/soc/qcom/adsp_sleepmon.ko
+          drivers/soc/qcom/altmode-glink.ko
+          drivers/soc/qcom/boot_stats.ko
+          drivers/soc/qcom/cdsprm.ko
+          drivers/soc/qcom/charger-ulog-glink.ko
+          drivers/soc/qcom/core_hang_detect.ko
+          drivers/soc/qcom/dcc_v2.ko
+          drivers/soc/qcom/dcvs/memlat.ko
+          drivers/soc/qcom/eud.ko
+          drivers/soc/qcom/fsa4480-i2c.ko
+          drivers/soc/qcom/glink_pkt.ko
+          drivers/soc/qcom/glink_probe.ko
+          drivers/soc/qcom/gplaf_scmi.ko
+          drivers/soc/qcom/guestvm_loader.ko
+          drivers/soc/qcom/hung_task_enh.ko
+          drivers/soc/qcom/hyp_core_ctl.ko
+          drivers/soc/qcom/llcc_perfmon.ko
+          drivers/soc/qcom/mdt_loader.ko
+          drivers/soc/qcom/memshare/heap_mem_ext_v01.ko
+          drivers/soc/qcom/memshare/msm_memshare.ko
+          drivers/soc/qcom/microdump_collector.ko
+          drivers/soc/qcom/msm_ext_display.ko
+          drivers/soc/qcom/msm_performance.ko
+          drivers/soc/qcom/msm_show_epoch.ko
+          drivers/soc/qcom/panel_event_notifier.ko
+          drivers/soc/qcom/pdr_interface.ko
+          drivers/soc/qcom/plh_scmi.ko
+          drivers/soc/qcom/pmic-pon-log.ko
+          drivers/soc/qcom/pmic_glink.ko
+          drivers/soc/qcom/qbt_handler.ko
+          drivers/soc/qcom/qcom_cpuss_sleep_stats.ko
+          drivers/soc/qcom/qcom_logbuf_vendor_hooks.ko
+          drivers/soc/qcom/qcom_ramdump.ko
+          drivers/soc/qcom/qcom_soc_wdt.ko
+          drivers/soc/qcom/qdsp6v2/cdsp-loader.ko
+          drivers/soc/qcom/qdss_bridge.ko
+          drivers/soc/qcom/qfprom-sys.ko
+          drivers/soc/qcom/qmi_helpers.ko
+          drivers/soc/qcom/qpnp-pbs.ko
+          drivers/soc/qcom/qsee_ipc_irq_bridge.ko
+          drivers/soc/qcom/rimps_log.ko
+          drivers/soc/qcom/rq_stats.ko
+          drivers/soc/qcom/sensors_ssc.ko
+          drivers/soc/qcom/shared_rail_scmi.ko
+          drivers/soc/qcom/smcinvoke_mod.ko
+          drivers/soc/qcom/smp2p.ko
+          drivers/soc/qcom/smp2p_sleepstate.ko
+          drivers/soc/qcom/sync_fence/qcom_sync_file.ko
+          drivers/soc/qcom/sys_pm_vx.ko
+          drivers/soc/qcom/sysmon_subsystem_stats.ko
+          drivers/spi/spi-msm-geni.ko
+          drivers/thermal/qcom/bcl_soc.ko
+          drivers/thermal/qcom/cpu_voltage_cooling.ko
+          drivers/thermal/qcom/ddr_cdev.ko
+          drivers/thermal/qcom/msm_lmh_dcvs.ko
+          drivers/thermal/qcom/policy_engine.ko
+          drivers/thermal/qcom/qcom-spmi-temp-alarm.ko
+          drivers/thermal/qcom/qti-adc-tm.ko
+          drivers/thermal/qcom/qti_cpufreq_cdev.ko
+          drivers/thermal/qcom/qti_devfreq_cdev.ko
+          drivers/thermal/qcom/qti_qmi_cdev.ko
+          drivers/thermal/qcom/qti_qmi_sensor_v2.ko
+          drivers/thermal/qcom/qti_userspace_cdev.ko
+          drivers/thermal/qcom/sdpm_clk.ko
+          drivers/tty/hvc/hvc_gunyah.ko
+          drivers/uio/msm_sharedmem/msm_sharedmem.ko
+          drivers/usb/dwc3/dwc3-msm.ko
+          drivers/usb/gadget/function/usb_f_ccid.ko
+          drivers/usb/gadget/function/usb_f_cdev.ko
+          drivers/usb/gadget/function/usb_f_diag.ko
+          drivers/usb/gadget/function/usb_f_gsi.ko
+          drivers/usb/gadget/function/usb_f_qdss.ko
+          drivers/usb/phy/phy-msm-snps-eusb2.ko
+          drivers/usb/phy/phy-msm-snps-hs.ko
+          drivers/usb/phy/phy-msm-ssusb-qmp.ko
+          drivers/usb/phy/phy-qcom-emu.ko
+          drivers/usb/redriver/nb7vpq904m.ko
+          drivers/usb/redriver/redriver.ko
+          drivers/usb/repeater/repeater-i2c-eusb2.ko
+          drivers/usb/repeater/repeater.ko
+          drivers/usb/typec/ucsi/ucsi_glink.ko
+          drivers/virt/gunyah/gh_irq_lend.ko
+          drivers/virt/gunyah/gh_mem_notifier.ko
+          drivers/virt/gunyah/gh_virtio_backend.ko
+          kernel/msm_sysstats.ko
+          mm/zsmalloc.ko
+          net/qrtr/qrtr-gunyah.ko
+          net/qrtr/qrtr-mhi.ko
+          net/qrtr/qrtr-smd.ko
+          sound/usb/snd-usb-audio-qmi.ko
+          techpack/mmrm/driver/msm-mmrm.ko
+          '
+
+          # 额外需要在 vendor_boot 分区替换的内核模块
+          vendor_boot_need_modules='
+          arch/arm64/gunyah/gh_arm_drv.ko
+          drivers/base/regmap/qti-regmap-debugfs.ko
+          drivers/base/regmap/regmap-spmi.ko
+          drivers/clk/qcom/clk-dummy.ko
+          drivers/clk/qcom/clk-qcom.ko
+          drivers/clk/qcom/clk-rpmh.ko
+          drivers/clk/qcom/dispcc-diwali.ko
+          drivers/clk/qcom/dispcc-waipio.ko
+          drivers/clk/qcom/gcc-diwali.ko
+          drivers/clk/qcom/gcc-waipio.ko
+          drivers/clk/qcom/gdsc-regulator.ko
+          drivers/cpufreq/qcom-cpufreq-hw.ko
+          drivers/dma-buf/heaps/qcom_dma_heaps.ko
+          drivers/firmware/arm_scmi/c1dcvs_vendor.ko
+          drivers/firmware/arm_scmi/pmu_vendor.ko
+          drivers/firmware/qcom-scm.ko
+          drivers/hwspinlock/qcom_hwspinlock.ko
+          drivers/interconnect/qcom/icc-bcm-voter.ko
+          drivers/interconnect/qcom/icc-debug.ko
+          drivers/interconnect/qcom/icc-rpmh.ko
+          drivers/interconnect/qcom/qnoc-diwali.ko
+          drivers/interconnect/qcom/qnoc-qos.ko
+          drivers/interconnect/qcom/qnoc-waipio.ko
+          drivers/iommu/arm/arm-smmu/arm_smmu.ko
+          drivers/iommu/iommu-logger.ko
+          drivers/iommu/msm_dma_iommu_mapping.ko
+          drivers/iommu/qcom_iommu_util.ko
+          drivers/irqchip/qcom-pdc.ko
+          drivers/mailbox/msm_qmp.ko
+          drivers/mfd/qcom-spmi-pmic.ko
+          drivers/mmc/host/cqhci.ko
+          drivers/nfc/qti/nfc_i2c.ko
+          drivers/nvmem/nvmem_qcom-spmi-sdam.ko
+          drivers/perf/qcom_llcc_pmu.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-cape.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-diwali.ko
+          drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-waipio.ko
+          drivers/phy/qualcomm/phy-qcom-ufs.ko
+          drivers/pinctrl/qcom/pinctrl-cape.ko
+          drivers/pinctrl/qcom/pinctrl-diwali.ko
+          drivers/pinctrl/qcom/pinctrl-msm.ko
+          drivers/pinctrl/qcom/pinctrl-waipio.ko
+          drivers/platform/msm/msm-geni-se.ko
+          drivers/power/reset/qcom-dload-mode.ko
+          drivers/power/reset/qcom-reboot-reason.ko
+          drivers/power/reset/reboot-mode.ko
+          drivers/regulator/debug-regulator.ko
+          drivers/regulator/proxy-consumer.ko
+          drivers/regulator/qti-fixed-regulator.ko
+          drivers/regulator/rpmh-regulator.ko
+          drivers/regulator/stub-regulator.ko
+          drivers/rtc/rtc-pm8xxx.ko
+          drivers/soc/qcom/cmd-db.ko
+          drivers/soc/qcom/crypto-qti-common.ko
+          drivers/soc/qcom/crypto-qti-hwkm.ko
+          drivers/soc/qcom/dcvs/bwmon.ko
+          drivers/soc/qcom/dcvs/c1dcvs_scmi.ko
+          drivers/soc/qcom/dcvs/dcvs_fp.ko
+          drivers/soc/qcom/dcvs/pmu_scmi.ko
+          drivers/soc/qcom/dcvs/qcom-dcvs.ko
+          drivers/soc/qcom/dcvs/qcom-pmu-lib.ko
+          drivers/soc/qcom/hwkm.ko
+          drivers/soc/qcom/llcc-qcom.ko
+          drivers/soc/qcom/mem-hooks.ko
+          drivers/soc/qcom/mem_buf/mem_buf.ko
+          drivers/soc/qcom/mem_buf/mem_buf_dev.ko
+          drivers/soc/qcom/memory_dump_v2.ko
+          drivers/soc/qcom/minidump.ko
+          drivers/soc/qcom/qcom_aoss.ko
+          drivers/soc/qcom/qcom_cpu_vendor_hooks.ko
+          drivers/soc/qcom/qcom_gic_intr_routing.ko
+          drivers/soc/qcom/qcom_ipcc.ko
+          drivers/soc/qcom/qcom_rimps.ko
+          drivers/soc/qcom/qcom_rpmh.ko
+          drivers/soc/qcom/qcom_wdt_core.ko
+          drivers/soc/qcom/secure_buffer.ko
+          drivers/soc/qcom/smem.ko
+          drivers/soc/qcom/socinfo.ko
+          drivers/soc/qcom/tmecom/tmecom-intf.ko
+          drivers/spmi/spmi-pmic-arb.ko
+          drivers/staging/extend_reclaim/extend_reclaim.ko
+          drivers/staging/kshrink_slabd/kshrink_slabd.ko
+          drivers/staging/kshrink_lruvecd/kshrink_lruvecd.ko
+          drivers/thermal/qcom/bcl_pmic5.ko
+          drivers/thermal/qcom/cpu_hotplug.ko
+          drivers/thermal/qcom/qcom_tsens.ko
+          drivers/thermal/qcom/thermal_pause.ko
+          drivers/tty/serial/msm_geni_serial.ko
+          drivers/usb/phy/phy-generic.ko
+          drivers/virt/gunyah/gh_ctrl.ko
+          drivers/virt/gunyah/gh_dbl.ko
+          drivers/virt/gunyah/gh_msgq.ko
+          drivers/virt/gunyah/gh_rm_drv.ko
+          drivers/virt/gunyah/gh_virt_wdt.ko
+          kernel/trace/qcom_ipc_logging.ko
+          net/qrtr/qrtr.ko
+          '
+
+          # 额外需要在 vendor_dlkm 分区替换的内核模块
+          vendor_dlkm_need_modules='
+          drivers/input/touchscreen/goodix_9916r/goodix_core.ko
+          drivers/input/touchscreen/xiaomi/xiaomi_touch.ko
+          drivers/soc/qcom/vh_fs/vh_fs.ko
+          drivers/staging/binder_prio/binder_prio.ko
+          drivers/staging/qcacld-3.0/qca6490.ko
+          net/mac80211/mac80211.ko
+          net/wireless/cfg80211.ko
+          techpack/audio/asoc/codecs/aw882xx/aw882xx_dlkm.ko
+          techpack/audio/asoc/codecs/hdmi_dlkm.ko
+          techpack/audio/asoc/codecs/lpass-cdc/lpass_cdc_dlkm.ko
+          techpack/audio/asoc/codecs/lpass-cdc/lpass_cdc_rx_macro_dlkm.ko
+          techpack/audio/asoc/codecs/lpass-cdc/lpass_cdc_tx_macro_dlkm.ko
+          techpack/audio/asoc/codecs/lpass-cdc/lpass_cdc_va_macro_dlkm.ko
+          techpack/audio/asoc/codecs/lpass-cdc/lpass_cdc_wsa2_macro_dlkm.ko
+          techpack/audio/asoc/codecs/lpass-cdc/lpass_cdc_wsa_macro_dlkm.ko
+          techpack/audio/asoc/codecs/mbhc_dlkm.ko
+          techpack/audio/asoc/codecs/stub_dlkm.ko
+          techpack/audio/asoc/codecs/swr_dmic_dlkm.ko
+          techpack/audio/asoc/codecs/swr_haptics_dlkm.ko
+          techpack/audio/asoc/codecs/wcd937x/wcd937x_dlkm.ko
+          techpack/audio/asoc/codecs/wcd937x/wcd937x_slave_dlkm.ko
+          techpack/audio/asoc/codecs/wcd938x/wcd938x_dlkm.ko
+          techpack/audio/asoc/codecs/wcd938x/wcd938x_slave_dlkm.ko
+          techpack/audio/asoc/codecs/wcd9xxx_dlkm.ko
+          techpack/audio/asoc/codecs/wcd_core_dlkm.ko
+          techpack/audio/asoc/codecs/wsa881x_dlkm.ko
+          techpack/audio/asoc/codecs/wsa883x/wsa883x_dlkm.ko
+          techpack/audio/asoc/machine_dlkm.ko
+          techpack/audio/dsp/adsp_loader_dlkm.ko
+          techpack/audio/dsp/audio_prm_dlkm.ko
+          techpack/audio/dsp/audpkt_ion_dlkm.ko
+          techpack/audio/dsp/q6_dlkm.ko
+          techpack/audio/dsp/q6_notifier_dlkm.ko
+          techpack/audio/dsp/q6_pdr_dlkm.ko
+          techpack/audio/dsp/spf_core_dlkm.ko
+          techpack/audio/ipc/audio_pkt_dlkm.ko
+          techpack/audio/ipc/gpr_dlkm.ko
+          techpack/audio/soc/pinctrl_lpi_dlkm.ko
+          techpack/audio/soc/snd_event_dlkm.ko
+          techpack/audio/soc/swr_ctrl_dlkm.ko
+          techpack/audio/soc/swr_dlkm.ko
+          techpack/cvp/msm/msm-cvp.ko
+          techpack/dataipa/drivers/platform/msm/gsi/gsim.ko
+          techpack/dataipa/drivers/platform/msm/ipa/ipa_clients/ipa_clientsm.ko
+          techpack/dataipa/drivers/platform/msm/ipa/ipa_clients/rndisipam.ko
+          techpack/dataipa/drivers/platform/msm/ipa/ipam.ko
+          techpack/dataipa/drivers/platform/msm/ipa/ipanetm.ko
+          techpack/datarmnet-ext/aps/rmnet_aps.ko
+          techpack/datarmnet-ext/offload/rmnet_offload.ko
+          techpack/datarmnet-ext/perf/rmnet_perf.ko
+          techpack/datarmnet-ext/perf_tether/rmnet_perf_tether.ko
+          techpack/datarmnet-ext/sch/rmnet_sch.ko
+          techpack/datarmnet-ext/shs/rmnet_shs.ko
+          techpack/datarmnet-ext/wlan/rmnet_wlan.ko
+          techpack/datarmnet/core/rmnet_core.ko
+          techpack/datarmnet/core/rmnet_ctl.ko
+          techpack/eva/msm/msm-eva.ko
+          techpack/video/msm_video.ko
+          '
+
+          # 不一定必须替换, 但有时候需要的内核模块
+          alt_need_modules='
+          drivers/input/touchscreen/xiaomi_los/xiaomi_touch.ko
+          drivers/input/misc/pm8941-pwrkey.ko
+          drivers/misc/hwid/hwid.ko
+          drivers/misc/ntsync.ko
+          drivers/media/rc/ir-spi.ko
+          drivers/soc/qcom/soc_sleep_stats.ko
+          drivers/soc/qcom/subsystem_sleep_stats.ko
+          drivers/thermal/mi_thermal_interface.ko
+          drivers/scsi/ufs/ufs_qcom.ko
+          drivers/scsi/ufs/ufshcd-crypto-qti.ko
+          drivers/hwtracing/google/coresight-clk-amba-placeholder.ko
+          drivers/hwtracing/google/coresight-clk-placeholder.ko
+          kernel/sched/walt/sched-walt.ko
+          techpack/display/msm/msm_drm.ko
+          techpack/camera/camera.ko
+          '
+
+          rm ${OUTPUT_DIR}/*.ko 2>/dev/null
+          rm ${OUTPUT_DIR}/vendor_boot_modules/*.ko 2>/dev/null
+          rm ${OUTPUT_DIR}/vendor_dlkm_modules/*.ko 2>/dev/null
+          rm ${OUTPUT_DIR}/alt_kernel_modules/*.ko 2>/dev/null
+
+          strip_kmod() {
+          	local module=$1
+          	local output_dir=$2
+          	local module_file_name
+
+          	[ -n "$module" ] || return 1
+          	if [ ! -f "$module" ]; then
+          		echo "- ! ${module} not found!"
+          		return 1
+          	fi
+
+          	module_file_name=$(basename $module)
+          	case "$module_file_name" in
+          		"qca6490.ko") module_file_name="qca_cld3_qca6490.ko";;
+          	esac
+
+          	echo "- Striping $module_file_name ..."
+          	llvm-strip -S "$module" -o ${output_dir}/${module_file_name}
+          }
+
+          for module in $both_need_modules; do
+          	strip_kmod "${KDIR}/out/$module" "${OUTPUT_DIR}/vendor_boot_modules"
+          done
+
+          cp ${OUTPUT_DIR}/vendor_boot_modules/* ${OUTPUT_DIR}/vendor_dlkm_modules
+
+          for module in $vendor_boot_need_modules; do
+          	strip_kmod "${KDIR}/out/$module" "${OUTPUT_DIR}/vendor_boot_modules"
+          done
+          for module in $vendor_dlkm_need_modules; do
+          	strip_kmod "${KDIR}/out/$module" "${OUTPUT_DIR}/vendor_dlkm_modules"
+          done
+          for module in $alt_need_modules; do
+          	strip_kmod "${KDIR}/out/$module" "${OUTPUT_DIR}/alt_kernel_modules"
+          done
+
+          cp -f out/arch/arm64/boot/Image ${OUTPUT_DIR}/Image
+          cp -f out/arch/arm64/boot/Image ${OUTPUT_DIR}/Image_ksu
+          cp -f out/arch/arm64/boot/Image ${OUTPUT_DIR}/Image_susfs
+          cp -f out/vmlinux.symvers     ${OUTPUT_DIR}/Image_vmlinux.symvers
+
+          test -f ${OUTPUT_DIR}/Image || { echo "::error::kernel Image was not produced"; exit 1; }
+
+      - name: Build Re-Kernel (eBPF)
+        continue-on-error: true
+        run: |
+          set -e
+
+          curl -sSL -o bpftool.tar.gz \
+            https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
+          mkdir -p bpftool-bin
+          tar -xzf bpftool.tar.gz -C bpftool-bin
+          chmod +x bpftool-bin/bpftool
+
+          wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip
+          unzip -q android-ndk-r27d-linux.zip
+          rm -f android-ndk-r27d-linux.zip
+
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/Sakion-Team/Re-Kernel.git rekernel-ebpf-src
+          cd rekernel-ebpf-src
+          git sparse-checkout set eBPF-Source
+          cd eBPF-Source
+
+          "${GITHUB_WORKSPACE}/bpftool-bin/bpftool" btf dump file \
+            "${GITHUB_WORKSPACE}/out/vmlinux" format c > include/vmlinux.h
+
+          NDK_PATH="${GITHUB_WORKSPACE}/android-ndk-r27d"
+
+          if ! make ARCH=aarch64 API=35 NDK_PATH="${NDK_PATH}"; then
+            echo "::warning::Re-Kernel eBPF build failed with plain vmlinux.h — retrying with EXTRA_BPF_CFLAGS=-DRK_DEFINE_BINDER_TYPES (binder structs may be missing from our BTF dump)."
+            make clean
+            make ARCH=aarch64 API=35 NDK_PATH="${NDK_PATH}" EXTRA_BPF_CFLAGS=-DRK_DEFINE_BINDER_TYPES
+          fi
+
+          cp out/rekernel.bpf.o "${GITHUB_WORKSPACE}/rekernel.bpf.o"
+          cp out/rekerneld_aarch64 "${GITHUB_WORKSPACE}/rekerneld_aarch64"
+
+      - name: Copy modules and images into AK3
+        run: |
+          cp -f ~/Melt_marble_out/vendor_boot_modules/* ~/AnyKernel3/_modules_hyperos/_vendor_boot_modules/
+          cp -f ~/Melt_marble_out/vendor_dlkm_modules/* ~/AnyKernel3/_modules_hyperos/_vendor_dlkm_modules/
+          cp -f ~/Melt_marble_out/alt_kernel_modules/ntsync.ko ~/AnyKernel3/_modules_hyperos/_alt/ntsync.ko
+          cp -f ~/Melt_marble_out/Image ~/AnyKernel3/Image
+          cp -f ~/Melt_marble_out/Image ~/AnyKernel3/Image_ksu
+          cp -f ~/Melt_marble_out/Image ~/AnyKernel3/Image_susfs
+          cp -f ~/Melt_marble_out/Image_vmlinux.symvers ~/AnyKernel3/
+
+      - name: Prepare AK3 module metadata and package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          home = Path.home()
+          base = home / "AnyKernel3" / "_modules_hyperos"
+          meta = home / "stock_meta"
+
+          def read_lines(path):
+              if not path.exists():
+                  return []
+              return [line.strip() for line in path.read_text().splitlines() if line.strip()]
+
+          def generate_load(module_dir, stock_load, output_name, inserts=()):
+              for dummy in module_dir.glob("dummy.ko"):
+                  dummy.unlink()
+              files = {p.name for p in module_dir.glob("*.ko")}
+              # Keep the stock load order and duplicates; only drop modules
+              # that are not present in the package.
+              lines = [line for line in read_lines(stock_load) if line in files]
+              for anchor, additions in inserts:
+                  present = [line for line in additions if line in files and line not in lines]
+                  if not present:
+                      continue
+                  index = lines.index(anchor) if anchor in lines else len(lines)
+                  lines[index:index] = present
+              if not lines:
+                  raise SystemExit(f"No modules found in {module_dir}")
+              (module_dir / output_name).write_text("\n".join(lines) + "\n")
+
+          vb = base / "_vendor_boot_modules"
+          dlkm = base / "_vendor_dlkm_modules"
+
+          vb_load_inserts = (
+              ("bootinfo.ko", ("kshrink_slabd.ko", "kshrink_lruvecd.ko")),
+          )
+          generate_load(vb, meta / "vb.load", "modules.load", vb_load_inserts)
+
+          vb_recovery_inserts = (
+              ("msm_sysstats.ko", ("kshrink_slabd.ko", "kshrink_lruvecd.ko")),
+              ("qseecom-mod.ko", ("hdcp.ko",)),
+          )
+          generate_load(vb, meta / "vb.recovery", "modules.load.recovery", vb_recovery_inserts)
+          (vb / "modules.blocklist").write_text((meta / "vb.blocklist").read_text())
+
+          dlkm_load_inserts = (
+              ("msm_show_resume_irq.ko", ("vh_fs.ko",)),
+              ("qseecom-mod.ko", ("hdcp.ko",)),
+              ("snd-usb-audio-qmi.ko", (
+                  "coresight-clk-placeholder.ko",
+                  "coresight-clk-amba-placeholder.ko",
+              )),
+              ("qrtr-smd.ko", ("cfg80211.ko", "mac80211.ko")),
+          )
+          generate_load(dlkm, meta / "dlkm.load", "modules.load", dlkm_load_inserts)
+          (dlkm / "modules.blocklist").write_text((meta / "dlkm.blocklist").read_text())
+          (dlkm / "modules.options").write_text(
+              "options dwc3_msm ep_addr_rxdbg_mask=0 ep_addr_txdbg_mask=0\n"
+          )
+          PY
+
+          cd ~/AnyKernel3
+          sed -i "s|^VMLINUX_SYMVERS_FILE = .*|VMLINUX_SYMVERS_FILE = 'Image_vmlinux.symvers'|" make_package.py
+          ls -l Image* _modules_hyperos/_vendor_boot_modules/modules.load* _modules_hyperos/_vendor_dlkm_modules/modules.load*
+          python3 ./make_package.py "$PACKAGE_VERSION"
+
+      - name: Upload AK3 package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Melt-Kernel-${{ env.PACKAGE_VERSION }}
+          path: /home/runner/AnyKernel3/${{ env.RELEASE_ASSET }}
+          if-no-files-found: error
+          archive: false
+
+      - name: Upload Re-Kernel eBPF artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: Re-Kernel-eBPF-${{ env.PACKAGE_VERSION }}
+          path: |
+            rekernel.bpf.o
+            rekerneld_aarch64
+          if-no-files-found: ignore
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP="$HOME/AnyKernel3/${RELEASE_ASSET}"
+          test -f "$ZIP"
+          NOTES="Automated Melt-Rebase CI build from ${KERNEL_COMMIT} (${BUILD_DATE}) with ${LLVM_TAG}.
+          WARNING: modules are a mix of stock HyperOS modules and rebuilt vendor modules - they may be ABI-incompatible with this kernel and cause a bootloop. Flash at your own risk."
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
+          else
+            gh release create "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --target "$KERNEL_COMMIT" --title "$RELEASE_TITLE" --notes "$NOTES"
+          fi
