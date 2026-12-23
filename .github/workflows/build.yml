@@ -8,11 +8,6 @@ on:
         required: false
         default: ""
         type: string
-      kernel_commit:
-        description: "Kernel source commit override (7-char short SHA supported, like nomount_ref); empty = use kernel_ref"
-        required: false
-        default: ""
-        type: string
       restore_cache:
         description: "Restore kernel build cache/ccache (uncheck to skip restoring ccache; LLVM toolchain cache is always restored)"
         required: false
@@ -58,11 +53,10 @@ jobs:
       - name: Resolve build target
         env:
           INPUT_KERNEL_REF: ${{ inputs.kernel_ref }}
-          INPUT_KERNEL_COMMIT: ${{ inputs.kernel_commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          KERNEL_REF="${INPUT_KERNEL_COMMIT:-${INPUT_KERNEL_REF:-}}"
+          KERNEL_REF="${INPUT_KERNEL_REF:-}"
           if [ -n "$KERNEL_REF" ]; then
             if git ls-remote --exit-code origin "refs/tags/$KERNEL_REF" >/dev/null 2>&1; then
               git fetch --depth=1 origin "refs/tags/$KERNEL_REF"
