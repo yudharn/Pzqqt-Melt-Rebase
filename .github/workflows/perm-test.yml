@@ -1,0 +1,22 @@
+name: Perm test
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test release permission
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "repo=$GITHUB_REPOSITORY sha=$GITHUB_SHA"
+          gh api repos/$GITHUB_REPOSITORY/actions/permissions/workflow
+          if gh release create perm-test-delete-me --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "perm test" --notes "delete me"; then
+            echo "RELEASE_CREATE_OK"
+            gh release delete perm-test-delete-me --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            echo "CLEANUP_OK"
+          else
+            echo "RELEASE_CREATE_FAILED"
+          fi
