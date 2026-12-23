@@ -81,7 +81,7 @@ jobs:
             echo "KERNEL_VERSION=$KERNEL_VERSION"
             echo "PACKAGE_VERSION=$PACKAGE_VERSION"
             echo "RELEASE_TAG=melt-rebase-ci"
-            echo "RELEASE_TITLE=Melt-Rebase Kernel CI"
+            echo "RELEASE_TITLE=Melt-Rebase-${KERNEL_VERSION}-BakaSU"
             echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}.zip"
             echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
           } >> "$GITHUB_ENV"
@@ -1308,7 +1308,7 @@ jobs:
       - name: Upload AK3 package artifact
         uses: actions/upload-artifact@v7
         with:
-          name: Melt-Kernel-${{ env.PACKAGE_VERSION }}
+          name: Melt-Rebase-${{ env.KERNEL_VERSION }}-BakaSU
           path: /home/runner/AnyKernel3/${{ env.RELEASE_ASSET }}
           if-no-files-found: error
           archive: false
