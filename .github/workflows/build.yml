@@ -13,6 +13,11 @@ on:
         required: false
         default: ""
         type: string
+      restore_cache:
+        description: "Restore cached LLVM toolchain and ccache (uncheck to skip restoring cache)"
+        required: false
+        default: true
+        type: boolean
       clang_source:
         description: "Clang toolchain source: llvm-latest (llvm/llvm-project) or bouquet (Slim LLVM 23.1.8)"
         required: true
@@ -175,13 +180,14 @@ jobs:
 
       - name: Restore Clang/LLVM toolchain
         id: toolchain-cache
+        if: inputs.restore_cache
         uses: actions/cache/restore@v6
         with:
           path: toolchains/llvm-toolchain
           key: llvm-toolchain-${{ env.LLVM_TAG }}
 
       - name: Download & extract Clang/LLVM toolchain
-        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        if: inputs.restore_cache == false || steps.toolchain-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           echo "==> Cache miss for ${LLVM_TAG}; downloading ${LLVM_URL}"
@@ -194,7 +200,7 @@ jobs:
           test -x "$CLANG_ROOT/clang" || { echo "::error::clang not found in the extracted toolchain"; exit 1; }
 
       - name: Save Clang/LLVM toolchain to cache
-        if: success() && steps.toolchain-cache.outputs.cache-hit != 'true'
+        if: success() && inputs.restore_cache && steps.toolchain-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: toolchains/llvm-toolchain
@@ -517,6 +523,7 @@ jobs:
           rm -rf /tmp/patch_dtb
 
       - name: Restore ccache
+        if: inputs.restore_cache
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
