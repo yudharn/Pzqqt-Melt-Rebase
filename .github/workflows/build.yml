@@ -80,7 +80,7 @@ jobs:
             echo "BUILD_DATE=$BUILD_DATE"
             echo "KERNEL_VERSION=$KERNEL_VERSION"
             echo "PACKAGE_VERSION=$PACKAGE_VERSION"
-            echo "RELEASE_TAG=melt-rebase-ci"
+            echo "RELEASE_TAG=Melt-Rebase-${KERNEL_VERSION}-${BUILD_DATE}-${SHORT_SHA}-${GITHUB_RUN_NUMBER}"
             echo "RELEASE_TITLE=Melt-Rebase-${KERNEL_VERSION}-BakaSU"
             echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}.zip"
             echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
