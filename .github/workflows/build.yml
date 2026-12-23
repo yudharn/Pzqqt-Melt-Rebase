@@ -82,7 +82,7 @@ jobs:
             echo "PACKAGE_VERSION=$PACKAGE_VERSION"
             echo "RELEASE_TAG=Melt-Rebase-${KERNEL_VERSION}-${BUILD_DATE}-${SHORT_SHA}-${GITHUB_RUN_NUMBER}"
             echo "RELEASE_TITLE=Melt-Rebase-${KERNEL_VERSION}-BakaSU"
-            echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}.zip"
+            echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}-BakaSU.zip"
             echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
           } >> "$GITHUB_ENV"
           git log -1 --oneline
@@ -1236,7 +1236,7 @@ jobs:
           cp -f ~/Melt_marble_out/Image_vmlinux.symvers ~/AnyKernel3/
 
           # name the package Melt-Rebase-<version>.zip instead of the template default
-          sed -i 's|^PACKAGE_NAME_MULTI = .*|PACKAGE_NAME_MULTI = "Melt-Rebase-%s.zip"|' ~/AnyKernel3/make_package.py
+          sed -i 's|^PACKAGE_NAME_MULTI = .*|PACKAGE_NAME_MULTI = "Melt-Rebase-%s-BakaSU.zip"|' ~/AnyKernel3/make_package.py
 
       - name: Prepare AK3 module metadata and package
         run: |
