@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_ref:
-        description: "Kernel tag/branch/commit to build; empty = Yudharn-melt-rebase HEAD"
+        description: "Kernel tag/branch/commit (8-char short SHA supported) to build; empty = Yudharn-melt-rebase HEAD"
         required: false
         default: ""
         type: string
@@ -48,6 +48,7 @@ jobs:
       - name: Resolve build target
         env:
           INPUT_KERNEL_REF: ${{ inputs.kernel_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           KERNEL_REF="${INPUT_KERNEL_REF:-}"
@@ -57,11 +58,19 @@ jobs:
             elif git ls-remote --exit-code origin "refs/heads/$KERNEL_REF" >/dev/null 2>&1; then
               git fetch --depth=1 origin "refs/heads/$KERNEL_REF"
             else
-              git fetch --depth=1 origin "$KERNEL_REF"
+              FETCH_REF="$KERNEL_REF"
+              if [[ "$KERNEL_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+                FULL_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${KERNEL_REF}" --jq .sha 2>/dev/null || true)
+                if [ -n "$FULL_SHA" ]; then
+                  FETCH_REF="$FULL_SHA"
+                  echo "==> Resolved commit ${KERNEL_REF} to ${FULL_SHA}"
+                fi
+              fi
+              git fetch --depth=1 origin "$FETCH_REF"
             fi
             git checkout --detach FETCH_HEAD
           fi
-          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          SHORT_SHA=$(git rev-parse --short=8 HEAD)
           BUILD_DATE=$(date +'%Y%m%d')
           KERNEL_VERSION=$(awk -F'=' '
             /^VERSION[ \t]*=/      {gsub(/[ \t]/, "", $2); v=$2}
