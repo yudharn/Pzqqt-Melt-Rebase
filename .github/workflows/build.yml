@@ -8,8 +8,8 @@ on:
         required: false
         default: ""
         type: string
-      extra_commits:
-        description: "Optional kernel commits to cherry-pick after checkout (space/comma-separated; SHA or owner/repo@SHA)"
+      kernel_commit:
+        description: "Kernel source commit override (short SHA supported, like susfs_ref/nomount_ref); empty = use kernel_ref"
         required: false
         default: ""
         type: string
@@ -53,11 +53,11 @@ jobs:
       - name: Resolve build target
         env:
           INPUT_KERNEL_REF: ${{ inputs.kernel_ref }}
-          INPUT_EXTRA_COMMITS: ${{ inputs.extra_commits }}
+          INPUT_KERNEL_COMMIT: ${{ inputs.kernel_commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          KERNEL_REF="${INPUT_KERNEL_REF:-}"
+          KERNEL_REF="${INPUT_KERNEL_COMMIT:-${INPUT_KERNEL_REF:-}}"
           if [ -n "$KERNEL_REF" ]; then
             if git ls-remote --exit-code origin "refs/tags/$KERNEL_REF" >/dev/null 2>&1; then
               git fetch --depth=1 origin "refs/tags/$KERNEL_REF"
@@ -75,33 +75,6 @@ jobs:
               git fetch --depth=1 origin "$FETCH_REF"
             fi
             git checkout --detach FETCH_HEAD
-          fi
-          EXTRA_COMMITS="${INPUT_EXTRA_COMMITS:-}"
-          if [ -n "$EXTRA_COMMITS" ]; then
-            for ITEM in $(printf '%s' "$EXTRA_COMMITS" | tr ',;\r\n\t' '     '); do
-              REPO="$GITHUB_REPOSITORY"
-              REF="$ITEM"
-              if [[ "$ITEM" == *@* ]]; then
-                REPO="${ITEM%%@*}"
-                REF="${ITEM##*@}"
-              fi
-              FULL_SHA=$(gh api "repos/${REPO}/commits/${REF}" --jq .sha 2>/dev/null || true)
-              if [ -z "$FULL_SHA" ]; then
-                echo "::error::Could not resolve extra kernel commit '${ITEM}' in ${REPO}"
-                exit 1
-              fi
-              echo "==> Cherry-picking extra kernel commit ${ITEM} (${FULL_SHA}) from ${REPO}"
-              if [ "$REPO" = "$GITHUB_REPOSITORY" ]; then
-                git fetch --depth=2 origin "$FULL_SHA"
-              else
-                git fetch --depth=2 "https://github.com/${REPO}.git" "$FULL_SHA"
-              fi
-              if ! git -c user.name="GitHub Actions" -c user.email="actions@users.noreply.github.com" cherry-pick "$FULL_SHA"; then
-                echo "::error::Cherry-pick failed for ${ITEM} (${FULL_SHA}); resolve the conflict or drop the commit"
-                git cherry-pick --abort >/dev/null 2>&1 || true
-                exit 1
-              fi
-            done
           fi
           SHORT_SHA=$(git rev-parse --short=8 HEAD)
           BUILD_DATE=$(date +'%Y%m%d')
