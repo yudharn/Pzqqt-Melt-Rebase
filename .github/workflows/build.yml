@@ -63,14 +63,26 @@ jobs:
           fi
           SHORT_SHA=$(git rev-parse --short=12 HEAD)
           BUILD_DATE=$(date +'%Y%m%d')
-          PACKAGE_VERSION="ci-${BUILD_DATE}-${SHORT_SHA}"
+          KERNEL_VERSION=$(awk -F'=' '
+            /^VERSION[ \t]*=/      {gsub(/[ \t]/, "", $2); v=$2}
+            /^PATCHLEVEL[ \t]*=/   {gsub(/[ \t]/, "", $2); p=$2}
+            /^SUBLEVEL[ \t]*=/     {gsub(/[ \t]/, "", $2); s=$2}
+            /^EXTRAVERSION[ \t]*=/ {gsub(/[ \t]/, "", $2); e=$2}
+            END {print v "." p "." s e}
+          ' Makefile)
+          if [[ ! "$KERNEL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::Could not determine Linux kernel version from Makefile (got: '$KERNEL_VERSION')"
+            exit 1
+          fi
+          PACKAGE_VERSION="${KERNEL_VERSION}"
           {
             echo "SHORT_SHA=$SHORT_SHA"
             echo "BUILD_DATE=$BUILD_DATE"
+            echo "KERNEL_VERSION=$KERNEL_VERSION"
             echo "PACKAGE_VERSION=$PACKAGE_VERSION"
             echo "RELEASE_TAG=melt-rebase-ci"
             echo "RELEASE_TITLE=Melt-Rebase Kernel CI"
-            echo "RELEASE_ASSET=Melt-Rebase-${PACKAGE_VERSION}.zip"
+            echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}.zip"
             echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
           } >> "$GITHUB_ENV"
           git log -1 --oneline
@@ -1322,5 +1334,9 @@ jobs:
             gh release upload "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
           else
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              echo "Release ${RELEASE_TAG} is missing but the tag exists; recreating the tag at ${KERNEL_COMMIT}"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}"
+            fi
             gh release create "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --target "$KERNEL_COMMIT" --title "$RELEASE_TITLE" --notes "$NOTES"
           fi
