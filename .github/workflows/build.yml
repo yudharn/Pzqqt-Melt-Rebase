@@ -256,6 +256,102 @@ jobs:
           rm -rf ~/AnyKernel3
           git clone https://github.com/Pzqqt/AnyKernel3.git -b Marble-Melt --depth=1 ~/AnyKernel3
 
+      - name: Patch AK3 Adreno 830 spoof option
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          home = Path.home()
+          ak = home / "AnyKernel3" / "anykernel.sh"
+          s = ak.read_text()
+
+          if "disguised_adreno830=" not in s:
+              marker = '''# Disguised the GPU model as Adreno730v3
+          disguised_adreno730=false
+          if keycode_select \\
+              "$_LANG_SELECT_DISGUISED_ADRENO730" \\
+              " " \\
+              "$_LANG_NOTES" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO730_PROMPT_1" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO730_PROMPT_2" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO730_PROMPT_3" \\
+              "$_LANG_SELECT_DISGUISED_ADRENO730_PROMPT_4"; then
+          \tdisguised_adreno730=true
+          fi
+          '''
+              if marker not in s:
+                  raise SystemExit("Adreno730 selection block not found in anykernel.sh")
+              block = marker + '''
+          # Disguised the GPU model as Adreno830v2 (skipped when Adreno730 spoof is selected)
+          disguised_adreno830=false
+          if ! ${disguised_adreno730}; then
+          \tif keycode_select \\
+          \t    "$_LANG_SELECT_DISGUISED_ADRENO830" \\
+          \t    " " \\
+          \t    "$_LANG_NOTES" \\
+          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_1" \\
+          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_2" \\
+          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_3" \\
+          \t    "$_LANG_SELECT_DISGUISED_ADRENO830_PROMPT_4"; then
+          \t\tdisguised_adreno830=true
+          \tfi
+          fi
+          '''
+              s = s.replace(marker, block, 1)
+
+          if '"qcom,gpu-model" "Adreno830v2"' not in s:
+              marker2 = '''# Copy the gpu frequency and voltage configuration of old dtb to the new dtb
+          if [ "$(sha1 $ukee_dtb)" != "$(sha1 ${home}/dtb)" ]; then
+          \tcopy_gpu_pwrlevels_conf "$ukee_dtb" ${home}/dtb
+          \tsync
+          fi
+
+          rm -rf ${home}/_dtbs
+          '''
+              if marker2 not in s:
+                  raise SystemExit("GPU pwrlevels/copy anchor not found in anykernel.sh")
+              new2 = '''# Copy the gpu frequency and voltage configuration of old dtb to the new dtb
+          if [ "$(sha1 $ukee_dtb)" != "$(sha1 ${home}/dtb)" ]; then
+          \tcopy_gpu_pwrlevels_conf "$ukee_dtb" ${home}/dtb
+          \tsync
+          fi
+
+          if ${disguised_adreno830}; then
+          \t${bin}/fdtput ${home}/dtb "/soc/qcom,kgsl-3d0@3d00000" "qcom,gpu-model" "Adreno830v2" -ts
+          fi
+          unset disguised_adreno830
+
+          rm -rf ${home}/_dtbs
+          '''
+              s = s.replace(marker2, new2, 1)
+
+          ak.write_text(s)
+
+          langs = {
+              "en.lang": '''_LANG_SELECT_DISGUISED_ADRENO830="Disguised the GPU model as Adreno830?"
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_1="WARNING: The GPU model of Snapdragon 8 Elite is Adreno830."
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_2="This might cause a BOOTLOOP!"
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_3="Disguising the GPU model as Adreno830 may unlock"
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_4="higher image quality/fps in games; side effects unknown."
+          ''',
+              "cn.lang": '''_LANG_SELECT_DISGUISED_ADRENO830="是否伪装 GPU 型号为 Adreno830?"
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_1="警告: 骁龙 8 Elite 的 GPU 型号为 Adreno830."
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_2="这可能导致手机无限重启 (BOOTLOOP)!"
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_3="将 GPU 型号伪装成 Adreno830 或许可以在"
+          _LANG_SELECT_DISGUISED_ADRENO830_PROMPT_4="某些游戏中解锁更高画质或帧率, 但副作用未知."
+          ''',
+          }
+          for name, block in langs.items():
+              p = home / "AnyKernel3" / "langs" / name
+              t = p.read_text()
+              if "_LANG_SELECT_DISGUISED_ADRENO830=" not in t:
+                  anchor = "_LANG_SELECT_NTSYNC="
+                  if anchor not in t:
+                      raise SystemExit(f"anchor {anchor} not found in {name}")
+                  t = t.replace(anchor, block + "\n" + anchor, 1)
+                  p.write_text(t)
+          PY
+
       - name: Extract stock firmware files from OS2.0.5.0.VMRCNXM
         run: |
           mkdir -p ~/img_OS2.0.5.0.VMRCNXM
