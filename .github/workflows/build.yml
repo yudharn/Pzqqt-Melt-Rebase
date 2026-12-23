@@ -17,12 +17,12 @@ on:
           - llvm-latest
           - bouquet
       susfs_ref:
-        description: "SuSFS commit/tag/branch; empty = gki-android12-5.10"
+        description: "SuSFS commit/tag/branch (8-char short SHA supported); empty = gki-android12-5.10"
         required: false
         default: ""
         type: string
       nomount_ref:
-        description: "NoMount commit/tag/branch; empty = master"
+        description: "NoMount commit/tag/branch (8-char short SHA supported); empty = master"
         required: false
         default: ""
         type: string
@@ -434,14 +434,22 @@ jobs:
           SUSFS_URL=https://gitlab.com/simonpunk/susfs4ksu.git
           SUSFS_REF="${INPUT_SUSFS_REF:-}"
           if [[ -n "$SUSFS_REF" ]]; then
-            echo "==> SuSFS: fetching ref ${SUSFS_REF}"
+            SUSFS_RESOLVED="$SUSFS_REF"
+            if [[ "$SUSFS_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              SUSFS_FULL=$(curl -fsSL "https://gitlab.com/api/v4/projects/simonpunk%2Fsusfs4ksu/repository/commits/${SUSFS_REF}" 2>/dev/null | jq -r '.id // empty' 2>/dev/null || true)
+              if [[ "$SUSFS_FULL" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "==> SuSFS: resolved ${SUSFS_REF} to ${SUSFS_FULL}"
+                SUSFS_RESOLVED="$SUSFS_FULL"
+              fi
+            fi
+            echo "==> SuSFS: fetching ref ${SUSFS_RESOLVED}"
             git init -q susfs
             git -C susfs remote add origin "$SUSFS_URL"
-            if git -C susfs fetch --depth=1 origin "$SUSFS_REF" 2>/dev/null; then
+            if git -C susfs fetch --depth=1 origin "$SUSFS_RESOLVED" 2>/dev/null; then
               git -C susfs checkout --detach FETCH_HEAD
             else
               git -C susfs fetch origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*"
-              git -C susfs checkout --detach "$SUSFS_REF"
+              git -C susfs checkout --detach "$SUSFS_RESOLVED"
             fi
           else
             git clone --depth=1 -b gki-android12-5.10 "$SUSFS_URL" susfs
@@ -597,9 +605,17 @@ jobs:
       - name: Integrate NoMount
         env:
           INPUT_NOMOUNT_REF: ${{ inputs.nomount_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           NOMOUNT_REF="${INPUT_NOMOUNT_REF:-master}"
+          if [[ "$NOMOUNT_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            NOMOUNT_FULL=$(gh api "repos/maxsteeel/nomount/commits/${NOMOUNT_REF}" --jq .sha 2>/dev/null || true)
+            if [[ "$NOMOUNT_FULL" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "==> NoMount: resolved ${NOMOUNT_REF} to ${NOMOUNT_FULL}"
+              NOMOUNT_REF="$NOMOUNT_FULL"
+            fi
+          fi
           echo "==> NoMount: target ${NOMOUNT_REF}"
           curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh -o /tmp/nomount-setup.sh
           bash /tmp/nomount-setup.sh "$NOMOUNT_REF"
