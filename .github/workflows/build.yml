@@ -11,13 +11,13 @@ on:
         default: ""
         type: string
       clang_source:
-        description: "Clang toolchain source: bouquet (Slim LLVM 23.1.8) or llvm-latest (llvm/llvm-project)"
+        description: "Clang toolchain source: llvm-latest (llvm/llvm-project) or bouquet (Slim LLVM 23.1.8)"
         required: true
         type: choice
-        default: bouquet
+        default: llvm-latest
         options:
-          - bouquet
           - llvm-latest
+          - bouquet
 
 permissions:
   contents: write
@@ -104,7 +104,7 @@ jobs:
           INPUT_CLANG_SOURCE: ${{ inputs.clang_source }}
         run: |
           set -euo pipefail
-          CLANG_SOURCE="${INPUT_CLANG_SOURCE:-bouquet}"
+          CLANG_SOURCE="${INPUT_CLANG_SOURCE:-llvm-latest}"
           if [[ "$CLANG_SOURCE" == "bouquet" ]]; then
             LLVM_TAG="23.1.8-bouquet"
             LLVM_URL="https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-23.1.8-x86_64.tar.xz"
@@ -531,6 +531,28 @@ jobs:
           bash rekernel-src/Integrate/patches.sh
           echo "CONFIG_REKERNEL=y" >> arch/arm64/configs/marble_defconfig
           echo "CONFIG_REKERNEL_NETWORK=y" >> arch/arm64/configs/marble_defconfig
+
+      - name: Append eBPF kernel configs
+        run: |
+          set -euo pipefail
+          cat >> arch/arm64/configs/marble_defconfig <<'EOF'
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_BPF_SYSCALL=y
+          CONFIG_BPF_JIT=y
+          CONFIG_CGROUP_BPF=y
+          CONFIG_BPF_EVENTS=y
+          CONFIG_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_UPROBE_EVENTS=y
+          CONFIG_NET_CLS_ACT=y
+          CONFIG_NET_CLS_BPF=y
+          CONFIG_NET_ACT_BPF=y
+          CONFIG_NET_SCH_INGRESS=y
+          CONFIG_DEBUG_INFO=y
+          # CONFIG_DEBUG_INFO_DWARF4 is not set
+          CONFIG_DEBUG_INFO_BTF=y
+          CONFIG_DEBUG_INFO_BTF_MODULES=y
+          EOF
 
       - name: Compile kernel
         run: |
