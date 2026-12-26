@@ -1,7 +1,28 @@
-name: Build Melt-Rebase Kernel minimal (BakaSU+SuSFS+NoMount)
+name: Build Melt-Rebase Kernel minimal (root manager + optional SuSFS/NoMount)
 
 on:
   workflow_dispatch:
+    inputs:
+      manager:
+        description: "Root manager to integrate (SuSFS in-tree patch is applied only when supported by the manager)"
+        required: true
+        type: choice
+        default: bakasu
+        options:
+          - bakasu
+          - kernelsu-next
+          - kernelsu-official
+          - sukisu-ultra
+      susfs:
+        description: "Enable SuSFS addon (applied only when supported by the selected manager)"
+        required: false
+        default: true
+        type: boolean
+      nomount:
+        description: "Enable NoMount"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -24,6 +45,7 @@ jobs:
       - name: Resolve build target
         env:
           INPUT_KERNEL_REF: 
+          INPUT_MANAGER: ${{ inputs.manager }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -60,14 +82,27 @@ jobs:
             exit 1
           fi
           PACKAGE_VERSION="${KERNEL_VERSION}"
+          MANAGER="${INPUT_MANAGER:-bakasu}"
+          case "$MANAGER" in
+            bakasu)           MANAGER_NAME="BakaSU" ;;
+            kernelsu-next)    MANAGER_NAME="KernelSU-Next" ;;
+            kernelsu-official) MANAGER_NAME="KernelSU" ;;
+            sukisu-ultra)     MANAGER_NAME="SukiSU-Ultra" ;;
+            *)
+              echo "::error::Unsupported root manager: ${MANAGER}"
+              exit 1
+              ;;
+          esac
           {
             echo "SHORT_SHA=$SHORT_SHA"
             echo "BUILD_DATE=$BUILD_DATE"
             echo "KERNEL_VERSION=$KERNEL_VERSION"
             echo "PACKAGE_VERSION=$PACKAGE_VERSION"
+            echo "MANAGER=$MANAGER"
+            echo "MANAGER_NAME=$MANAGER_NAME"
             echo "RELEASE_TAG=Melt-Rebase-${KERNEL_VERSION}-${BUILD_DATE}-${SHORT_SHA}-${GITHUB_RUN_NUMBER}"
-            echo "RELEASE_TITLE=Melt-Rebase-${KERNEL_VERSION}-BakaSU"
-            echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}-BakaSU.zip"
+            echo "RELEASE_TITLE=Melt-Rebase-${KERNEL_VERSION}-${MANAGER_NAME}"
+            echo "RELEASE_ASSET=Melt-Rebase-${KERNEL_VERSION}-${MANAGER_NAME}.zip"
             echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
           } >> "$GITHUB_ENV"
           git log -1 --oneline
@@ -215,16 +250,52 @@ jobs:
           key: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-${{ github.sha }}
           restore-keys: ccache-melt-rebase-${{ runner.os }}-${{ env.LLVM_TAG }}-
 
-      - name: Integrate BakaSU
+      - name: Integrate root manager
+        env:
+          INPUT_MANAGER: ${{ inputs.manager }}
         run: |
           set -euo pipefail
-          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+          MANAGER="${INPUT_MANAGER:-bakasu}"
+          case "$MANAGER" in
+            bakasu)
+              echo "==> Integrating BakaSU (main)"
+              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+              ;;
+            kernelsu-next)
+              echo "==> Integrating KernelSU Next (dev)"
+              curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
+              ;;
+            kernelsu-official)
+              echo "==> Integrating KernelSU official (main)"
+              curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s main
+              ;;
+            sukisu-ultra)
+              echo "==> Integrating SukiSU Ultra (main)"
+              curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s main
+              ;;
+            *)
+              echo "::error::Unsupported root manager: $MANAGER"
+              exit 1
+              ;;
+          esac
 
       - name: Integrate SuSFS
         env:
           INPUT_SUSFS_REF: 
+          INPUT_SUSFS: ${{ inputs.susfs }}
         run: |
           set -uo pipefail
+          MANAGER="${MANAGER:-bakasu}"
+          if [[ "${INPUT_SUSFS:-true}" != "true" ]]; then
+            echo "::notice::SuSFS disabled by workflow input; skipping SuSFS integration"
+            echo "SUSFS_ENABLED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if ! grep -rqs --include='Kconfig*' --exclude-dir=.git --exclude-dir=out 'config KSU_SUSFS' .; then
+            echo "::notice::SuSFS: ${MANAGER} has no in-tree KSU_SUSFS support; skipping SuSFS integration"
+            echo "SUSFS_ENABLED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
           SUSFS_URL=https://gitlab.com/simonpunk/susfs4ksu.git
           SUSFS_REF="${INPUT_SUSFS_REF:-}"
           if [[ -n "$SUSFS_REF" ]]; then
@@ -394,14 +465,21 @@ jobs:
               echo "::warning::SuSFS: could not find the KSU_SUSFS Kconfig, PRIORITY_UID_FILTER symbol not added"
             fi
           fi
+          echo "SUSFS_ENABLED=true" >> "$GITHUB_ENV"
 
       - name: Integrate NoMount
         env:
           INPUT_NOMOUNT_REF: 
+          INPUT_NOMOUNT: ${{ inputs.nomount }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           NOMOUNT_REF="${INPUT_NOMOUNT_REF:-master}"
+          if [[ "${INPUT_NOMOUNT:-true}" != "true" ]]; then
+            echo "::notice::NoMount disabled by workflow input; skipping NoMount integration"
+            echo "NOMOUNT_ENABLED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
           if [[ "$NOMOUNT_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
             NOMOUNT_FULL=$(gh api "repos/maxsteeel/nomount/commits/${NOMOUNT_REF}" --jq .sha 2>/dev/null || true)
             if [[ "$NOMOUNT_FULL" =~ ^[0-9a-f]{40}$ ]]; then
@@ -414,6 +492,7 @@ jobs:
           bash /tmp/nomount-setup.sh "$NOMOUNT_REF"
           echo "NOMOUNT_COMMIT=$(git -C NoMount rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
           echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/marble_defconfig
+          echo "NOMOUNT_ENABLED=true" >> "$GITHUB_ENV"
 
       - name: Compile kernel
         run: |
@@ -450,7 +529,7 @@ jobs:
           
           make O=out marble_defconfig
           missing=0
-          for c in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER CONFIG_NOMOUNT; do
+          for c in CONFIG_KSU; do
             if grep -q "^${c}=y" out/.config; then
               echo "==> ${c}=y"
             else
@@ -458,6 +537,26 @@ jobs:
               missing=1
             fi
           done
+          if [[ "${SUSFS_ENABLED:-false}" == "true" ]]; then
+            for c in CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER; do
+              if grep -q "^${c}=y" out/.config; then
+                echo "==> ${c}=y"
+              else
+                echo "::error::${c} missing from out/.config"
+                missing=1
+              fi
+            done
+          fi
+          if [[ "${NOMOUNT_ENABLED:-false}" == "true" ]]; then
+            for c in CONFIG_NOMOUNT; do
+              if grep -q "^${c}=y" out/.config; then
+                echo "==> ${c}=y"
+              else
+                echo "::error::${c} missing from out/.config"
+                missing=1
+              fi
+            done
+          fi
           [ "$missing" -eq 0 ] || exit 1
           
           # Image only: no modules are built in this diagnostic workflow.
@@ -485,7 +584,7 @@ jobs:
       - name: Upload AK3 package artifact
         uses: actions/upload-artifact@v7
         with:
-          name: Melt-Rebase-${{ env.KERNEL_VERSION }}-BakaSU-minimal
+          name: Melt-Rebase-${{ env.KERNEL_VERSION }}-${{ env.MANAGER_NAME }}-minimal
           path: ${{ env.RELEASE_ASSET }}
           if-no-files-found: error
           archive: false
@@ -497,7 +596,7 @@ jobs:
           ZIP="${GITHUB_WORKSPACE}/${RELEASE_ASSET}"
           test -f "$ZIP"
           NOTES="Minimal diagnostic build from ${KERNEL_COMMIT} (${BUILD_DATE}) with ${LLVM_TAG}.
-          Built with BakaSU, SuSFS and NoMount only (no Re-Kernel, no module rebuild). Kernel Image is built from source; AnyKernel3 ships its prebuilt HyperOS module package. Flash at your own risk."
+          Root manager: ${MANAGER_NAME}. SuSFS: ${SUSFS_ENABLED:-false}; NoMount: ${NOMOUNT_ENABLED:-false}. No Re-Kernel and no module rebuild. Kernel Image is built from source; AnyKernel3 ships its prebuilt HyperOS module package. Flash at your own risk."
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
