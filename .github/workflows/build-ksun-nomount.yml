@@ -1,0 +1,178 @@
+name: Build Melt-Rebase (KernelSU-Next + NoMount, Image only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: melt-rebase-ksun-nomount
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CCACHE_DIR: /home/runner/.ccache
+      TZ: Asia/Jakarta
+      # AnyKernel3 upstream murni, tanpa paket modul
+      AK3_REF: dca9dc370838d919d56c1f59ec78b27a14a72c68
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /opt/az /usr/share/swift
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Setup SWAP
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libdw-dev \
+            build-essential lz4 zstd cpio python3 ccache zip unzip wget curl jq git \
+            dwarves gcc-aarch64-linux-gnu file
+
+      - name: Resolve Clang toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          JSON=$(curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/llvm/llvm-project/releases/latest)
+          LLVM_TAG=$(jq -r '.tag_name' <<<"$JSON")
+          LLVM_URL=$(jq -r '.assets[] | select(.name | test("Linux-X64\\.tar\\.xz$")) | .browser_download_url' <<<"$JSON" | head -n 1)
+          [ -n "$LLVM_URL" ] || { echo "::error::LLVM Linux-X64 tidak ditemukan"; exit 1; }
+          {
+            echo "LLVM_TAG=$LLVM_TAG"
+            echo "LLVM_URL=$LLVM_URL"
+            echo "CLANG_ROOT=$GITHUB_WORKSPACE/toolchains/llvm-toolchain/bin"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore Clang/LLVM toolchain
+        id: toolchain-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: toolchains/llvm-toolchain
+          key: llvm-toolchain-${{ env.LLVM_TAG }}
+
+      - name: Download Clang/LLVM toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p toolchains/llvm-toolchain
+          wget -q "$LLVM_URL" -O toolchains/llvm.tar.xz
+          tar -xJf toolchains/llvm.tar.xz -C toolchains/llvm-toolchain --strip-components=1
+          rm -f toolchains/llvm.tar.xz
+          test -x "$CLANG_ROOT/clang"
+
+      - name: Save Clang/LLVM toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: toolchains/llvm-toolchain
+          key: llvm-toolchain-${{ env.LLVM_TAG }}
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-melt-ksun-${{ runner.os }}-${{ env.LLVM_TAG }}-${{ github.sha }}
+          restore-keys: ccache-melt-ksun-${{ runner.os }}-${{ env.LLVM_TAG }}-
+
+      - name: Integrate KernelSU-Next
+        run: |
+          set -euo pipefail
+          curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
+          sed -i '/^CONFIG_KSU_SUSFS/d' arch/arm64/configs/marble_defconfig
+          printf '\nCONFIG_KSU=y\n' >> arch/arm64/configs/marble_defconfig
+
+      - name: Integrate NoMount
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh -o /tmp/nomount-setup.sh
+          bash /tmp/nomount-setup.sh master
+          printf '\nCONFIG_NOMOUNT=y\n' >> arch/arm64/configs/marble_defconfig
+
+      - name: Compile Image
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_ROOT:$PATH"
+          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1
+          export KBUILD_BUILD_USER="Rebuild By" KBUILD_BUILD_HOST="Yudharn"
+          unset LOCALVERSION || true
+          export CCACHE_COMPILERCHECK=none CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=true CCACHE_NOHARDLINK=true
+          mkdir -p "$CCACHE_DIR"
+          ccache -M 3G
+          ccache -o compression=true
+
+          make O=out CC=clang HOSTCC=clang marble_defconfig
+          for c in CONFIG_KSU CONFIG_NOMOUNT; do
+            grep -q "^${c}=y" out/.config || { echo "::error::${c} tidak aktif"; exit 1; }
+          done
+
+          make -j"$(nproc)" O=out KCFLAGS="-Wno-error=unused-function" \
+            CC="ccache clang" HOSTCC="ccache clang" Image
+          test -s out/arch/arm64/boot/Image
+          ccache -s
+
+      - name: Package zip (Image only)
+        run: |
+          set -euo pipefail
+          VERSION=$(make -s kernelversion)
+          ZIP="Melt-Rebase-${VERSION}-KernelSU-Next-NoMount.zip"
+          AK3="$RUNNER_TEMP/ak3"
+
+          git init -q "$AK3"
+          git -C "$AK3" fetch -q --depth=1 https://github.com/osm0sis/AnyKernel3.git "$AK3_REF"
+          git -C "$AK3" checkout -q FETCH_HEAD
+
+          # flash boot saja: tidak sentuh dtb, dtbo, vendor_boot, vendor_dlkm
+          cat > "$AK3/anykernel.sh" <<'AK3_EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=Melt-Rebase KernelSU-Next + NoMount (marble)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=marble
+          device.name2=marblein
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          block=boot;
+          is_slot_device=auto;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          AK3_EOF
+
+          cp out/arch/arm64/boot/Image "$AK3/Image"
+          (cd "$AK3" && zip -r9 -q "$GITHUB_WORKSPACE/$ZIP" . -x ".git/*" ".github/*" "README.md" "*placeholder*")
+          unzip -l "$ZIP"
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.ZIP }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
