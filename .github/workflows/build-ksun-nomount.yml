@@ -1,7 +1,12 @@
-name: Build Melt-Rebase (KernelSU-Next + NoMount, Image only)
+name: Build Melt-Rebase (NoMount + opsi KernelSU-Next, Image only)
 
 on:
   workflow_dispatch:
+    inputs:
+      ksunext:
+        description: "Pakai KernelSU-Next (tidak dicentang = tanpa root manager)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -90,6 +95,7 @@ jobs:
           restore-keys: ccache-melt-ksun-${{ runner.os }}-${{ env.LLVM_TAG }}-
 
       - name: Integrate KernelSU-Next
+        if: inputs.ksunext
         run: |
           set -euo pipefail
           curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
@@ -104,6 +110,8 @@ jobs:
           printf '\nCONFIG_NOMOUNT=y\n' >> arch/arm64/configs/marble_defconfig
 
       - name: Compile Image
+        env:
+          KSUNEXT: ${{ inputs.ksunext }}
         run: |
           set -euo pipefail
           export PATH="$CLANG_ROOT:$PATH"
@@ -117,9 +125,12 @@ jobs:
           ccache -o compression=true
 
           make O=out CC=clang HOSTCC=clang marble_defconfig
-          for c in CONFIG_KSU CONFIG_NOMOUNT; do
-            grep -q "^${c}=y" out/.config || { echo "::error::${c} tidak aktif"; exit 1; }
-          done
+          grep -q "^CONFIG_NOMOUNT=y" out/.config || { echo "::error::CONFIG_NOMOUNT tidak aktif"; exit 1; }
+          if [[ "$KSUNEXT" == "true" ]]; then
+            grep -q "^CONFIG_KSU=y" out/.config || { echo "::error::CONFIG_KSU tidak aktif"; exit 1; }
+          elif grep -q "^CONFIG_KSU=y" out/.config; then
+            echo "::error::CONFIG_KSU masih aktif padahal tanpa manager"; exit 1
+          fi
 
           make -j"$(nproc)" O=out KCFLAGS="-Wno-error=unused-function" \
             CC="ccache clang" HOSTCC="ccache clang" Image
@@ -127,10 +138,17 @@ jobs:
           ccache -s
 
       - name: Package zip (Image only)
+        env:
+          KSUNEXT: ${{ inputs.ksunext }}
         run: |
           set -euo pipefail
           VERSION=$(make -s kernelversion)
-          ZIP="Melt-Rebase-${VERSION}-KernelSU-Next-NoMount.zip"
+          if [[ "$KSUNEXT" == "true" ]]; then
+            VARIANT="KernelSU-Next-NoMount"; LABEL="KernelSU-Next + NoMount"
+          else
+            VARIANT="NoMount"; LABEL="NoMount"
+          fi
+          ZIP="Melt-Rebase-${VERSION}-${VARIANT}.zip"
           AK3="$RUNNER_TEMP/ak3"
 
           git init -q "$AK3"
@@ -141,7 +159,7 @@ jobs:
           cat > "$AK3/anykernel.sh" <<'AK3_EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Melt-Rebase KernelSU-Next + NoMount (marble)
+          kernel.string=Melt-Rebase @LABEL@ (marble)
           do.devicecheck=1
           do.modules=0
           do.systemless=1
@@ -164,6 +182,7 @@ jobs:
           write_boot;
           AK3_EOF
 
+          sed -i "s/@LABEL@/${LABEL}/" "$AK3/anykernel.sh"
           cp out/arch/arm64/boot/Image "$AK3/Image"
           (cd "$AK3" && zip -r9 -q "$GITHUB_WORKSPACE/$ZIP" . -x ".git/*" ".github/*" "README.md" "*placeholder*")
           unzip -l "$ZIP"
