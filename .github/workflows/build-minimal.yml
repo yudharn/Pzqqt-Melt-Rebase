@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       manager:
-        description: "Root manager to integrate (SuSFS in-tree patch is applied only when supported by the manager)"
+        description: "Root manager to integrate. SuSFS: in-tree patch for BakaSU/KernelSU/SukiSU; guard LKM for KernelSU-Next."
         required: true
         type: choice
         default: bakasu
@@ -13,8 +13,9 @@ on:
           - kernelsu-next
           - kernelsu-official
           - sukisu-ultra
+          - sukisu-nova
       susfs:
-        description: "Enable SuSFS addon (applied only when supported by the selected manager)"
+        description: "Enable SuSFS addon (kernel patch for BakaSU/KernelSU/SukiSU; native guard LKM for KernelSU-Next)"
         required: false
         default: true
         type: boolean
@@ -88,6 +89,7 @@ jobs:
             kernelsu-next)    MANAGER_NAME="KernelSU-Next" ;;
             kernelsu-official) MANAGER_NAME="KernelSU" ;;
             sukisu-ultra)     MANAGER_NAME="SukiSU-Ultra" ;;
+            sukisu-nova)     MANAGER_NAME="SukiSU-Nova" ;;
             *)
               echo "::error::Unsupported root manager: ${MANAGER}"
               exit 1
@@ -287,9 +289,31 @@ jobs:
               echo "==> Integrating KernelSU official (main)"
               curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s main
               ;;
-            sukisu-ultra)
-              echo "==> Integrating SukiSU Ultra (main)"
-              curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s main
+            sukisu-ultra|sukisu-nova)
+              # SukiSU Ultra was renamed SukiSU Nova upstream (2026-11-16).
+              # The SUSFS-capable driver lives on the "builtin" branches:
+              #   sukisu-ultra -> shirkneko/SukiSU builtin (original Ultra upstream, newest inline-SUSFS core)
+              #   sukisu-nova  -> SukiSU-Nova/SukiSU-Nova builtin-new (Nova org inline-SUSFS core)
+              if [ "$MANAGER" = "sukisu-ultra" ]; then
+                KSU_GIT_URL="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU"
+                KSU_GIT_REF="builtin"
+                KSU_LABEL="SukiSU Ultra builtin (shirkneko)"
+              else
+                KSU_GIT_URL="https://github.com/SukiSU-Nova/SukiSU-Nova"
+                KSU_GIT_REF="builtin-new"
+                KSU_LABEL="SukiSU Nova builtin-new"
+              fi
+              echo "==> Integrating ${KSU_LABEL}: ${KSU_GIT_URL}@${KSU_GIT_REF}"
+              rm -rf KernelSU
+              git clone --depth=1 --branch "$KSU_GIT_REF" "$KSU_GIT_URL" KernelSU
+              if [ -d common/drivers ]; then DRIVER_DIR=common/drivers; else DRIVER_DIR=drivers; fi
+              test -f "$DRIVER_DIR/Makefile"
+              test -f "$DRIVER_DIR/Kconfig"
+              ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$PWD/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+              grep -q "kernelsu" "$DRIVER_DIR/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVER_DIR/Makefile"
+              grep -q "source \"drivers/kernelsu/Kconfig\"" "$DRIVER_DIR/Kconfig" || sed -i "/endmenu/i source \"drivers/kernelsu/Kconfig\"" "$DRIVER_DIR/Kconfig"
+              echo "==> ${KSU_LABEL} wired into ${DRIVER_DIR}"
+              git -C KernelSU log -1 --oneline
               ;;
             *)
               echo "::error::Unsupported root manager: $MANAGER"
@@ -309,11 +333,39 @@ jobs:
             echo "SUSFS_ENABLED=false" >> "$GITHUB_ENV"
             exit 0
           fi
-          if ! grep -rqs --include='Kconfig*' --exclude-dir=.git --exclude-dir=out 'config KSU_SUSFS' .; then
-            echo "::notice::SuSFS: ${MANAGER} has no in-tree KSU_SUSFS support; skipping SuSFS integration"
-            echo "SUSFS_ENABLED=false" >> "$GITHUB_ENV"
+          # KernelSU-Next ships SuSFS as the native susfs_guard_lkm.ko loaded by
+          # ksud/manager; the classic kernel patch 50 does not match its hook layout.
+          if [ "$MANAGER" = "kernelsu-next" ]; then
+            echo "==> SuSFS mode: KernelSU-Next native guard LKM (no kernel-side patch)"
+            if [ ! -f KernelSU/kernel/susfs/Makefile ] || ! grep -q 'susfs_guard_lkm' KernelSU/kernel/susfs/Makefile; then
+              echo "::error::KernelSU-Next tree is missing kernel/susfs/susfs_guard_lkm sources"
+              exit 1
+            fi
+            for cfg in CONFIG_MODULES CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL; do
+              grep -q "^${cfg}=" arch/arm64/configs/marble_defconfig || echo "${cfg}=y" >> arch/arm64/configs/marble_defconfig
+            done
+            # Next's Kconfig has no CONFIG_KSU_SUSFS symbols; drop orphan defconfig lines.
+            sed -i '/^CONFIG_KSU_SUSFS/d' arch/arm64/configs/marble_defconfig
+            {
+              echo "SUSFS_ENABLED=lkm"
+              echo "SUSFS_MODE=lkm"
+              echo "SUSFS_DETAIL=KernelSU-Next native guard LKM (enable SuSFS auto-load in the KernelSU Next manager; KMI android12-5.10/android13-5.10)"
+            } >> "$GITHUB_ENV"
+            echo "==> KernelSU-Next SuSFS is delivered by the manager/ksud embedded susfs_guard_lkm.ko"
             exit 0
           fi
+
+          # In-tree inline SuSFS: official KernelSU needs the KSU-side hook patch 10;
+          # BakaSU and SukiSU builtin branches already define CONFIG_KSU_SUSFS.
+          NEED_KSU_PATCH10=false
+          case "$MANAGER" in
+            kernelsu-official) NEED_KSU_PATCH10=true ;;
+            bakasu|sukisu-ultra|sukisu-nova) ;;
+            *)
+              echo "::error::SuSFS: unsupported manager '${MANAGER}'"
+              exit 1
+              ;;
+          esac
           SUSFS_URL=https://gitlab.com/simonpunk/susfs4ksu.git
           SUSFS_REF="${INPUT_SUSFS_REF:-}"
           if [[ -n "$SUSFS_REF" ]]; then
@@ -340,7 +392,36 @@ jobs:
           SUSFS_COMMIT=$(git -C susfs rev-parse --short=8 HEAD)
           echo "SUSFS_COMMIT=$SUSFS_COMMIT" >> "$GITHUB_ENV"
           echo "==> SuSFS: simonpunk/susfs4ksu@${SUSFS_COMMIT}"
-          
+
+          if [ "${NEED_KSU_PATCH10:-false}" = "true" ]; then
+            P10="susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+            if [ ! -f "$P10" ]; then
+              echo "::error::SuSFS: KSU-side patch 10 not found: $P10"
+              exit 1
+            fi
+            echo "==> SuSFS: applying KSU-side hook patch 10 to the KernelSU tree"
+            P10_B=$(mktemp)
+            find KernelSU -name '*.rej' -not -path '*/.git/*' | sort > "$P10_B"
+            if ! patch -p1 -d KernelSU --batch --no-backup-if-mismatch < "$P10"; then
+              find KernelSU -name '*.rej' -not -path '*/.git/*' | sort > "$P10_B.rej"
+              echo "::error::SuSFS: KSU patch 10 failed to apply; rejects:"
+              comm -13 "$P10_B" "$P10_B.rej"
+              exit 1
+            fi
+            find KernelSU -name '*.rej' -not -path '*/.git/*' | sort > "$P10_B.rej"
+            if [ -s "$P10_B.rej" ]; then
+              echo "::error::SuSFS: KSU patch 10 left reject files:"
+              comm -13 "$P10_B" "$P10_B.rej"
+              exit 1
+            fi
+            rm -f "$P10_B" "$P10_B.rej"
+          fi
+          if ! grep -rqs --include='Kconfig*' --exclude-dir=.git 'config KSU_SUSFS' KernelSU/kernel; then
+            echo "::error::SuSFS: ${MANAGER} driver lacks CONFIG_KSU_SUSFS after KSU-side integration"
+            exit 1
+          fi
+          echo "==> SuSFS: ${MANAGER} driver exposes CONFIG_KSU_SUSFS"
+
           cp susfs/kernel_patches/fs/* fs/
           cp susfs/kernel_patches/include/linux/* include/linux/
           PATCH="$(realpath susfs/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch)"
@@ -484,6 +565,8 @@ jobs:
             fi
           fi
           echo "SUSFS_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SUSFS_MODE=inline" >> "$GITHUB_ENV"
+          echo "SUSFS_DETAIL=SuSFS inline (susfs ${SUSFS_COMMIT})" >> "$GITHUB_ENV"
 
       - name: Integrate NoMount
         env:
@@ -555,8 +638,18 @@ jobs:
               missing=1
             fi
           done
-          if [[ "${SUSFS_ENABLED:-false}" == "true" ]]; then
+          if [[ "${SUSFS_ENABLED:-false}" == "true" ]] || [[ "${SUSFS_MODE:-}" == "inline" ]]; then
             for c in CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER; do
+              if grep -q "^${c}=y" out/.config; then
+                echo "==> ${c}=y"
+              else
+                echo "::error::${c} missing from out/.config"
+                missing=1
+              fi
+            done
+          fi
+          if [[ "${SUSFS_MODE:-}" == "lkm" ]]; then
+            for c in CONFIG_MODULES CONFIG_KALLSYMS_ALL; do
               if grep -q "^${c}=y" out/.config; then
                 echo "==> ${c}=y"
               else
@@ -614,7 +707,7 @@ jobs:
           ZIP="${GITHUB_WORKSPACE}/${RELEASE_ASSET}"
           test -f "$ZIP"
           NOTES="Minimal diagnostic build from ${KERNEL_COMMIT} (${BUILD_DATE}) with ${LLVM_TAG}.
-          Root manager: ${MANAGER_NAME}. SuSFS: ${SUSFS_ENABLED:-false}; NoMount: ${NOMOUNT_ENABLED:-false}. No Re-Kernel and no module rebuild. Kernel Image is built from source; AnyKernel3 ships its prebuilt HyperOS module package. Flash at your own risk."
+          Root manager: ${MANAGER_NAME}. SuSFS: ${SUSFS_DETAIL:-${SUSFS_ENABLED:-false}}; NoMount: ${NOMOUNT_ENABLED:-false}. No Re-Kernel and no module rebuild. Kernel Image is built from source; AnyKernel3 ships its prebuilt HyperOS module package. Flash at your own risk."
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
