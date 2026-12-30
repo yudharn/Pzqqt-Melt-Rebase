@@ -1511,6 +1511,7 @@ jobs:
           path: ${{ env.RELEASE_ASSET }}
           if-no-files-found: error
           archive: false
+          retention-days: 90
 
       - name: Upload Re-Kernel eBPF artifacts
         uses: actions/upload-artifact@v7
@@ -1525,17 +1526,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ZIP="${GITHUB_WORKSPACE}/${RELEASE_ASSET}"
-          test -f "$ZIP"
           NOTES="Automated Melt-Rebase CI build from ${KERNEL_COMMIT} (${BUILD_DATE}) with ${LLVM_TAG}.
           Root manager: ${MANAGER_NAME}. SuSFS: ${SUSFS_DETAIL:-${SUSFS_ENABLED:-false}}; NoMount: ${NOMOUNT_ENABLED:-false}; Re-Kernel (Netlink + eBPF) included. Kernel Image and modules are built from source; AnyKernel3 keeps the HyperOS module layout with rebuilt modules. Flash at your own risk."
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
           else
             if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
               echo "Release ${RELEASE_TAG} is missing but the tag exists; recreating the tag at ${KERNEL_COMMIT}"
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}"
             fi
-            gh release create "$RELEASE_TAG" "$ZIP" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TITLE" --notes "$NOTES"
           fi
